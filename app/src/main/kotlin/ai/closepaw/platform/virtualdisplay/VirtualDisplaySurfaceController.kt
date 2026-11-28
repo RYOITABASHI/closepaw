@@ -49,6 +49,18 @@ internal class VirtualDisplaySurfaceController(
         // Retain the last surface as a recovery target, even when its attachment is unknown.
         private var unknownSurfaceFailure: VirtualDisplaySurfaceSwitchFailure? = null
 
+        /** Bumped on every surface (re)assignment; cached capture frames are keyed by it. */
+        @Volatile
+        var generation: Long = 0L
+                private set
+
+        /**
+         * Runs [block] only if the generation still equals [expected], atomically with respect to
+         * surface switches (which bump the generation under the same lock); null otherwise.
+         */
+        fun <T> atGeneration(expected: Long, block: () -> T): T? =
+                synchronized(stateLock) { if (generation == expected) block() else null }
+
         fun mode(): VirtualDisplaySurfaceMode = state.mode
 
         fun liveSurfaceView(): SurfaceView? = state.liveSurfaceView
@@ -57,6 +69,7 @@ internal class VirtualDisplaySurfaceController(
 
         fun reset() {
                 synchronized(stateLock) {
+                        generation++ // invalidates frames cached across a surface change
                         unknownSurfaceFailure = null
                         state =
                                 SurfaceState(
@@ -68,6 +81,7 @@ internal class VirtualDisplaySurfaceController(
 
         fun switchToLivePreview(surfaceView: SurfaceView) {
                 synchronized(stateLock) {
+                        generation++ // invalidates frames cached across a surface change
                         // Allow surface replacement even when already in LIVE_PREVIEW
                         // (e.g., viewer recreated after config change or surface loss)
                         if (state.mode == VirtualDisplaySurfaceMode.LIVE_PREVIEW &&
@@ -105,6 +119,7 @@ internal class VirtualDisplaySurfaceController(
 
         fun switchToImageReader() {
                 synchronized(stateLock) {
+                        generation++ // invalidates frames cached across a surface change
                         if (state.mode == VirtualDisplaySurfaceMode.IMAGE_READER && unknownSurfaceFailure == null) return
                         val reader = imageReaderProvider() ?: run {
                                 unknownSurfaceFailure?.let { throw it }

@@ -17,6 +17,8 @@ import ai.closepaw.util.recycleCompat
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 
@@ -116,10 +118,18 @@ internal class VirtualDisplayCaptureCoordinator(
                 }
         }
 
+        /** Last JPEG per ImageReader; see [LastFrameCache] (judgment item 2 (b)). */
+        private val lastFrame = LastFrameCache<ImageReader, VDScreenshotCapture>()
+
+        /** Serializes acquire + encode + remember: a newer frame is never replaced by an older one. */
+        private val imageReaderCapture = Mutex()
+
         private suspend fun captureFromImageReader(): VDScreenshotCapture? {
                 val reader = imageReaderProvider() ?: return null
 
-                return withContext(Dispatchers.Default) {
+                return imageReaderCapture.withLock { withContext(Dispatchers.Default) {
+                        // Read before acquiring: a surface switch after this only makes the key stale.
+                        val generation = surfaceController.generation
                         val image =
                                 try {
                                         reader.acquireLatestImage()
@@ -127,7 +137,16 @@ internal class VirtualDisplayCaptureCoordinator(
                                         Log.w(TAG, "acquireLatestImage failed", e)
                                         return@withContext null
                                 }
-                        if (image == null) return@withContext null
+                        // No new frame since the last acquire: the display is unchanged, so the
+                        // last frame of this same reader and surface generation is the current
+                        // screen. Not re-traced.
+                        if (image == null) {
+                                // Checked and retrieved atomically with respect to surface switches:
+                                // a switch racing this capture changes the generation and serves nothing.
+                                return@withContext surfaceController.atGeneration(generation) {
+                                        lastFrame.lastFor(reader, generation)?.copy(tracePath = null)
+                                }
+                        }
 
                         try {
                                 val plane = image.planes[0]
@@ -160,11 +179,16 @@ internal class VirtualDisplayCaptureCoordinator(
                                                 bitmap
                                         }
 
-                                screenshotProcessor.toScreenImage(cropped)
+                                screenshotProcessor.toScreenImage(cropped)?.also {
+                                        // Only a frame from an unchanged surface may be reused later.
+                                        surfaceController.atGeneration(generation) {
+                                                lastFrame.remember(reader, generation, it)
+                                        }
+                                }
                         } finally {
                                 image.close()
                         }
-                }
+                } }
         }
 
         private suspend fun captureFromPixelCopy(): VDScreenshotCapture? {
