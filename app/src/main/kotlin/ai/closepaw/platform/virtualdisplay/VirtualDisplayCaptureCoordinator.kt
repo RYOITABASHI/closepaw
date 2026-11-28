@@ -116,6 +116,9 @@ internal class VirtualDisplayCaptureCoordinator(
                 }
         }
 
+        /** Last JPEG per ImageReader; see [LastFrameCache] (judgment item 2 (b)). */
+        private val lastFrame = LastFrameCache<ImageReader, VDScreenshotCapture>()
+
         private suspend fun captureFromImageReader(): VDScreenshotCapture? {
                 val reader = imageReaderProvider() ?: return null
 
@@ -127,7 +130,9 @@ internal class VirtualDisplayCaptureCoordinator(
                                         Log.w(TAG, "acquireLatestImage failed", e)
                                         return@withContext null
                                 }
-                        if (image == null) return@withContext null
+                        // No new frame since the last acquire: the display is unchanged, so the
+                        // last frame of this same reader is the current screen. Not re-traced.
+                        if (image == null) return@withContext lastFrame.lastFor(reader)?.copy(tracePath = null)
 
                         try {
                                 val plane = image.planes[0]
@@ -160,7 +165,7 @@ internal class VirtualDisplayCaptureCoordinator(
                                                 bitmap
                                         }
 
-                                screenshotProcessor.toScreenImage(cropped)
+                                screenshotProcessor.toScreenImage(cropped)?.also { lastFrame.remember(reader, it) }
                         } finally {
                                 image.close()
                         }
