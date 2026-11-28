@@ -141,6 +141,8 @@ internal class VirtualDisplayCaptureCoordinator(
                         // last frame of this same reader and surface generation is the current
                         // screen. Not re-traced.
                         if (image == null) {
+                                // A switch racing this capture changes the generation: serve nothing.
+                                if (surfaceController.generation != generation) return@withContext null
                                 return@withContext lastFrame.lastFor(reader, generation)?.copy(tracePath = null)
                         }
 
@@ -175,7 +177,12 @@ internal class VirtualDisplayCaptureCoordinator(
                                                 bitmap
                                         }
 
-                                screenshotProcessor.toScreenImage(cropped)?.also { lastFrame.remember(reader, generation, it) }
+                                screenshotProcessor.toScreenImage(cropped)?.also {
+                                        // Only a frame from an unchanged surface may be reused later.
+                                        if (surfaceController.generation == generation) {
+                                                lastFrame.remember(reader, generation, it)
+                                        }
+                                }
                         } finally {
                                 image.close()
                         }
