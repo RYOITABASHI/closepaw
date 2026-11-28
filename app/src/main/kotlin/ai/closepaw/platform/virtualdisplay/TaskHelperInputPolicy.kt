@@ -10,11 +10,12 @@ internal object TaskHelperInputPolicy {
 
 /**
  * Judgment item 2 (2026-11-28): Shizuku as an explicit second input channel when the adb channel
- * is confirmed unavailable BEFORE dispatch. Off by default; enabling it as the default requires
- * the device negative checks (no display 0, STOP-ALL refusal, root refusal, unobservable refusal).
+ * is confirmed unavailable BEFORE dispatch. On by default since 2026-11-29 (owner decision 2026-11-28
+ * 23:24, after the device checks: no display 0, STOP-ALL refusal, root refusal, unobservable refusal,
+ * and observe images during the channel drop). Every guard in [decide] still applies.
  */
 internal object SecondChannelPolicy {
-    const val ENABLED = false
+    const val ENABLED = true
     const val SHELL_UID = 2000
 
     sealed interface Decision {
