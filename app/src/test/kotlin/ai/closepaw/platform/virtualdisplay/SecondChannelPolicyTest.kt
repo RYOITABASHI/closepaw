@@ -5,7 +5,6 @@ import ai.closepaw.platform.SystemButtonType
 import ai.closepaw.platform.UIAction
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -43,15 +42,15 @@ class SecondChannelPolicyTest {
         assertEquals(refuse("unobservable"), decide(observe = false))
     }
 
-    @Test fun shippedDisabledByDefault() {
-        assertFalse(SecondChannelPolicy.ENABLED)
+    @Test fun shippedEnabledByDefault() {
+        assertTrue(SecondChannelPolicy.ENABLED)
         val probe = object : SecondChannelProbe {
             override fun binderAlive() = true
             override fun serverUid() = 2000
             override fun displayExists(displayId: Int) = true
             override fun canObserve() = true
         }
-        assertFalse(probe.enabled())
+        assertTrue(probe.enabled())
     }
 
     private class FakeProbe(

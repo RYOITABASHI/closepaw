@@ -254,7 +254,7 @@ class VirtualDisplayPlatform(
         isDispatchCancelled?.invoke() == true
     }
     private val helperInputEnabled = TaskHelperInputPolicy.useHelper(Build.VERSION.SDK_INT)
-    /** Judgment item 2: facts for the Shizuku second input channel (policy flag off by default). */
+    /** Judgment item 2: facts for the Shizuku second input channel (policy flag on by default). */
     private val secondChannelProbe = object : SecondChannelProbe {
         override fun binderAlive(): Boolean = shizuku.isAvailable()
         override fun serverUid(): Int? = shizuku.serverUidOrNull()
