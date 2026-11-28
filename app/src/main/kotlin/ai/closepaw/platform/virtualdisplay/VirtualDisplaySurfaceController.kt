@@ -54,6 +54,13 @@ internal class VirtualDisplaySurfaceController(
         var generation: Long = 0L
                 private set
 
+        /**
+         * Runs [block] only if the generation still equals [expected], atomically with respect to
+         * surface switches (which bump the generation under the same lock); null otherwise.
+         */
+        fun <T> atGeneration(expected: Long, block: () -> T): T? =
+                synchronized(stateLock) { if (generation == expected) block() else null }
+
         fun mode(): VirtualDisplaySurfaceMode = state.mode
 
         fun liveSurfaceView(): SurfaceView? = state.liveSurfaceView
