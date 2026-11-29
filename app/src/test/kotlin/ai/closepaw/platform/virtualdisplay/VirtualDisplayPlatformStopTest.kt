@@ -28,7 +28,7 @@ import org.junit.Test
 class VirtualDisplayPlatformStopTest {
 
     @Test
-    fun `stop cleans VD tasks after surface reset and before release`() = runTest {
+    fun `stop without a home task cleans VD tasks after surface reset and before release`() = runTest {
         val displayId = 112
         val imageReader = mockk<ImageReader>(relaxed = true)
         val order = mutableListOf<String>()
@@ -68,6 +68,27 @@ class VirtualDisplayPlatformStopTest {
     }
 
     @Test
+    fun `stop keeps home root tasks until display release`() = runTest {
+        val displayId = 112
+        val imageReader = mockk<ImageReader>(relaxed = true)
+        val shizuku = mockk<ShizukuClient>(relaxed = true)
+        val platform = platform(service(), shizuku)
+        val homeTaskIds = setOf(41, 42)
+        every { shizuku.homeRootTaskIdsOnDisplay(displayId) } returns homeTaskIds
+        every { shizuku.removeRootTasksOnDisplay(displayId, homeTaskIds) } returns 1
+
+        setState(platform, VdState.Running(displayId, imageReader))
+
+        platform.stop()
+
+        verifyOrder {
+            shizuku.homeRootTaskIdsOnDisplay(displayId)
+            shizuku.removeRootTasksOnDisplay(displayId, homeTaskIds)
+            shizuku.releaseVirtualDisplay(displayId)
+        }
+    }
+
+    @Test
     fun `stopKeepingTasks releases the display and leaves its tasks alone`() = runTest {
         val displayId = 112
         val imageReader = mockk<ImageReader>(relaxed = true)
@@ -78,6 +99,7 @@ class VirtualDisplayPlatformStopTest {
 
         platform.stopKeepingTasks()
 
+        verify(exactly = 0) { shizuku.homeRootTaskIdsOnDisplay(any()) }
         verify(exactly = 0) { shizuku.removeRootTasksOnDisplay(any(), any()) }
         verify(exactly = 1) { shizuku.releaseVirtualDisplay(displayId) }
         verify(exactly = 1) { imageReader.close() }
@@ -94,6 +116,7 @@ class VirtualDisplayPlatformStopTest {
 
         platform.stopKeepingTasks()
 
+        verify(exactly = 0) { shizuku.homeRootTaskIdsOnDisplay(any()) }
         verify(exactly = 0) { shizuku.removeRootTasksOnDisplay(any(), any()) }
         verify(exactly = 1) { shizuku.releaseVirtualDisplay(displayId) }
     }
@@ -322,8 +345,9 @@ class VirtualDisplayPlatformStopTest {
     private fun platform(
             service: AccessibilityService,
             shizuku: ShizukuClient
-    ): VirtualDisplayPlatform =
-            VirtualDisplayPlatform(
+    ): VirtualDisplayPlatform {
+        every { shizuku.homeRootTaskIdsOnDisplay(any()) } returns emptySet()
+        return VirtualDisplayPlatform(
                     service = service,
                     shizuku = shizuku,
                     config =
@@ -336,6 +360,7 @@ class VirtualDisplayPlatformStopTest {
                     sessionConfig = SessionConfig(),
                     traceRecorder = NoopTraceRecorder
             )
+    }
 
     private fun service(onKeyboardControllerAccess: () -> Unit = {}): AccessibilityService {
         val keyboard = mockk<AccessibilityService.SoftKeyboardController>(relaxed = true)

@@ -39,6 +39,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 
@@ -814,12 +815,17 @@ class VirtualDisplayPlatform(
         stop()
     }
 
-    private fun removeRootTasksBeforeRelease(displayId: Int) {
+    private suspend fun removeRootTasksBeforeRelease(displayId: Int) {
         if (keepTasksOnStop) return
         try {
             // Displaced user tasks that could not be moved back are kept: releasing the display
             // then hands them to display 0 instead of destroying them.
-            shizuku.removeRootTasksOnDisplay(displayId, mainDisplayTasks?.protectedTaskIds().orEmpty())
+            val protectedTaskIds = mainDisplayTasks?.protectedTaskIds().orEmpty()
+            withContext(NonCancellable + Dispatchers.IO) {
+                // Keep Home until release so removing the last task cannot restart Home on display 0.
+                val homeTaskIds = shizuku.homeRootTaskIdsOnDisplay(displayId)
+                shizuku.removeRootTasksOnDisplay(displayId, protectedTaskIds + homeTaskIds)
+            }
         } catch (e: Exception) {
             Log.w(TAG, "VD task cleanup before release failed; continuing teardown", e)
         }

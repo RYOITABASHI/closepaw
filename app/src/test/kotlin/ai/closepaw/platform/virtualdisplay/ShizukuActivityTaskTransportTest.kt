@@ -109,6 +109,36 @@ class ShizukuActivityTaskTransportTest {
         assertThat(removed).isEqualTo(-1)
     }
 
+    @Test
+    fun `finds only home root tasks on the requested display`() {
+        val displayId = 112
+        val proxy = FakeActivityTaskManagerProxy(
+                infosByDisplay = mapOf(
+                        displayId to listOf(
+                                TypedRootTaskInfo(taskId = 41, activityType = 2),
+                                TypedRootTaskInfo(taskId = 42, activityType = 1),
+                        ),
+                        0 to listOf(TypedRootTaskInfo(taskId = 43, activityType = 2)),
+                ),
+        )
+        val transport = ShizukuActivityTaskTransport { proxy }
+
+        assertThat(transport.homeRootTaskIdsOnDisplay(displayId)).containsExactly(41)
+        assertThat(proxy.requestedDisplays).containsExactly(displayId)
+    }
+
+    class TypedRootTaskInfo(taskId: Int, activityType: Int) : TaskInfo(taskId) {
+        @JvmField val configuration = FakeConfiguration(activityType)
+    }
+
+    class FakeConfiguration(activityType: Int) {
+        @JvmField val windowConfiguration = FakeWindowConfiguration(activityType)
+    }
+
+    class FakeWindowConfiguration(private val type: Int) {
+        fun getActivityType(): Int = type
+    }
+
     open class TaskInfo(
             @JvmField val taskId: Int
     )
