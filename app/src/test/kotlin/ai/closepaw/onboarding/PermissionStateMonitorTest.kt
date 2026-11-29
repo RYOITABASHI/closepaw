@@ -33,6 +33,30 @@ class PermissionStateMonitorTest {
     }
 
     @Test
+    fun `accessibility enabled in system settings suppresses repair during rebinding`() {
+        val model = PermissionStateMonitor.deriveRepairModel(
+            accessibilityEnabled = true,
+            accessibilityBound = false,
+            overlayEnabled = false,
+            batteryIgnoringOptimizations = true,
+            batteryWasDone = true,
+        )!!
+        assertThat(model.accessibilityMissing).isFalse()
+        assertThat(model.overlayMissing).isTrue()
+    }
+
+    @Test
+    fun `bound accessibility service suppresses repair while settings catch up`() {
+        assertThat(PermissionStateMonitor.deriveRepairModel(
+            accessibilityEnabled = false,
+            accessibilityBound = true,
+            overlayEnabled = true,
+            batteryIgnoringOptimizations = true,
+            batteryWasDone = true,
+        )).isNull()
+    }
+
+    @Test
     fun `multiple missing permissions all reported`() {
         val model = derive(accessibility = false, overlay = false, batteryIgnoring = false)!!
         assertThat(model.accessibilityMissing).isTrue()

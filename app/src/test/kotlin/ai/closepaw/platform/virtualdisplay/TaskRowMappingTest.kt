@@ -3,6 +3,8 @@ package ai.closepaw.platform.virtualdisplay
 import ai.closepaw.taskhelper.TaskHelperProtocol
 import android.content.ComponentName
 import android.content.Intent
+import io.mockk.every
+import io.mockk.mockk
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -61,17 +63,19 @@ class TaskRowMappingTest {
     class TopAbsentRoot {
         @JvmField val taskId = 5
         @JvmField val topActivity: ComponentName? = null
-        @JvmField val baseActivity = ComponentName("org.base", "org.base.Main")
+        @JvmField val baseActivity = component("org.base")
         @JvmField val visible = false
     }
 
     class MultiPackageRoot {
         @JvmField val taskId = 7
-        @JvmField val topActivity = ComponentName("org.top", "org.top.Main")
-        @JvmField val baseActivity = ComponentName("org.base", "org.base.Main")
-        @JvmField val realActivity = ComponentName("org.real", "org.real.Main")
-        @JvmField val origActivity = ComponentName("org.orig", "org.orig.Main")
-        @JvmField val baseIntent = Intent().setComponent(ComponentName("org.intent", "org.intent.Main"))
+        @JvmField val topActivity = component("org.top")
+        @JvmField val baseActivity = component("org.base")
+        @JvmField val realActivity = component("org.real")
+        @JvmField val origActivity = component("org.orig")
+        @JvmField val baseIntent = mockk<Intent> {
+            every { component } returns component("org.intent")
+        }
         @JvmField val visible = true
     }
 
@@ -81,5 +85,11 @@ class TaskRowMappingTest {
 
     class WindowConfiguration {
         fun getWindowingMode(): Int = 2
+    }
+
+    companion object {
+        private fun component(expectedPackage: String): ComponentName = mockk {
+            every { packageName } returns expectedPackage
+        }
     }
 }
