@@ -1,5 +1,6 @@
 package ai.closepaw.app
 
+import ai.closepaw.BuildConfig
 import ai.closepaw.agent.cognition.context.ScreenSignature
 import ai.closepaw.mcp.BrainActionRecord
 import ai.closepaw.mcp.BrainActivityTracker
@@ -47,6 +48,7 @@ import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -74,6 +76,10 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.put
 import org.json.JSONArray
 import org.json.JSONObject
+
+private object EmptyRootSpikePairs {
+    val ids = AtomicLong()
+}
 
 internal class AgentServiceBrainSessions(
     private val serviceProvider: () -> AgentService?,
@@ -747,7 +753,18 @@ internal class AgentServiceBrainSessions(
     private fun displayLostMessage(reason: String) = "Virtual display lost: $reason"
 
     private suspend fun observe(brain: BrainSession, includeImage: Boolean): JsonObject {
-        val result = capture(brain)
+        val result = if (BuildConfig.EMPTY_ROOT_SPIKE) {
+            val vd = brain.session.getServices().platform as? VirtualDisplayPlatform
+            if (vd == null) {
+                capture(brain)
+            } else {
+                val pairId = EmptyRootSpikePairs.ids.incrementAndGet()
+                vd.logEmptyRootSpikeRows(pairId, "before")
+                capture(brain).also { vd.logEmptyRootSpikeRows(pairId, "after") }
+            }
+        } else {
+            capture(brain)
+        }
         if (result is CaptureResult.VdLost) displayLost(brain, result.reason)
         checkLive(brain)
         val captured = (result as? CaptureResult.Ok)?.capture
