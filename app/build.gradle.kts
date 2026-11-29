@@ -11,6 +11,8 @@ plugins {
     id("com.jaredsburrows.license") version "0.9.8"
 }
 
+val emptyRootSpikeEnabled = providers.gradleProperty("emptyRootSpike").orNull == "true"
+
 android {
     namespace = "ai.closepaw"
     compileSdk = 36
@@ -22,6 +24,7 @@ android {
         targetSdk = 36
         versionCode = (project.findProperty("VERSION_CODE") as String).toInt()
         versionName = project.findProperty("VERSION_NAME") as String
+        buildConfigField("boolean", "EMPTY_ROOT_SPIKE", "false")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -55,6 +58,30 @@ android {
             if (releaseSigning.storeFile != null) {
                 signingConfig = releaseSigning
             }
+        }
+        if (emptyRootSpikeEnabled) {
+            create("emptyRootSpike") {
+                initWith(getByName("debug"))
+                // Include the debug fixtures without enabling the app's debug receivers.
+                isDebuggable = false
+                matchingFallbacks += "debug"
+                signingConfig = signingConfigs.getByName("release").also {
+                    require(it.storeFile?.length()?.let { size -> size > 0 } == true &&
+                            !it.storePassword.isNullOrBlank() && !it.keyPassword.isNullOrBlank() &&
+                            !it.keyAlias.isNullOrBlank()) {
+                        "The empty-root spike requires the target release keystore and credentials."
+                    }
+                }
+                buildConfigField("boolean", "EMPTY_ROOT_SPIKE", "true")
+            }
+        }
+    }
+
+    if (emptyRootSpikeEnabled) {
+        sourceSets.getByName("emptyRootSpike") {
+            manifest.srcFile("src/debug/AndroidManifest.xml")
+            kotlin.srcDir("src/debug/kotlin")
+            res.srcDir("src/debug/res")
         }
     }
 
@@ -148,11 +175,14 @@ afterEvaluate {
     // crashes the mapping task. The mapping file is debug-only metadata for
     // Compose-aware stack traces — skipping the whole pipeline (produce →
     // merge → report) doesn't affect APK contents.
-    listOf(
-        "produceReleaseComposeMapping",
-        "mergeReleaseComposeMapping",
-        "reportReleaseComposeMappingErrors",
-    ).forEach { tasks.findByName(it)?.enabled = false }
+    val mappingVariants = if (emptyRootSpikeEnabled) listOf("Release", "EmptyRootSpike") else listOf("Release")
+    mappingVariants.forEach { variant ->
+        listOf(
+            "produce${variant}ComposeMapping",
+            "merge${variant}ComposeMapping",
+            "report${variant}ComposeMappingErrors",
+        ).forEach { tasks.findByName(it)?.enabled = false }
+    }
 }
 
 // Kotlin 2.3.0 compilerOptions DSL (replaces deprecated kotlinOptions)

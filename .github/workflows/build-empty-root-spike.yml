@@ -1,0 +1,93 @@
+name: Build empty-root spike
+
+on:
+  push:
+    branches: [spike/empty-root-build]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build spike with the target release key
+        env:
+          SIGNING_PROFILE: ${{ vars.EMPTY_ROOT_SPIKE_SIGNING || 'shelly' }}
+          SPIKE_VERSION_CODE: ${{ vars.EMPTY_ROOT_SPIKE_VERSION_CODE }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          SHELLY_CP_KEYSTORE_B64: ${{ secrets.SHELLY_CP_KEYSTORE_B64 }}
+          SHELLY_CP_KEYSTORE_PASSWORD: ${{ secrets.SHELLY_CP_KEYSTORE_PASSWORD }}
+          SHELLY_CP_KEY_ALIAS: ${{ secrets.SHELLY_CP_KEY_ALIAS }}
+          SHELLY_CP_KEY_PASSWORD: ${{ secrets.SHELLY_CP_KEY_PASSWORD }}
+        run: |
+          case "$SIGNING_PROFILE" in
+            shelly)
+              encoded="$SHELLY_CP_KEYSTORE_B64"
+              export KEYSTORE_PASSWORD="$SHELLY_CP_KEYSTORE_PASSWORD"
+              export KEY_ALIAS="$SHELLY_CP_KEY_ALIAS"
+              export KEY_PASSWORD="$SHELLY_CP_KEY_PASSWORD"
+              ;;
+            release)
+              encoded="$KEYSTORE_BASE64"
+              export KEY_ALIAS=closepaw
+              export KEY_PASSWORD="$KEYSTORE_PASSWORD"
+              ;;
+            *) echo "EMPTY_ROOT_SPIKE_SIGNING must be shelly or release" >&2; exit 1 ;;
+          esac
+          : "${encoded:?Missing target release keystore}" "${KEYSTORE_PASSWORD:?Missing keystore password}"
+          : "${KEY_ALIAS:?Missing key alias}" "${KEY_PASSWORD:?Missing key password}"
+
+          args=()
+          if [[ -n "$SPIKE_VERSION_CODE" ]]; then
+            [[ "$SPIKE_VERSION_CODE" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid spike versionCode" >&2; exit 1; }
+            args+=("-PVERSION_CODE=$SPIKE_VERSION_CODE")
+          fi
+
+          export KEYSTORE_PATH
+          KEYSTORE_PATH="$(mktemp "$RUNNER_TEMP/empty-root.XXXXXX")"
+          trap 'rm -f "$KEYSTORE_PATH"' EXIT
+          printf '%s' "$encoded" | base64 --decode > "$KEYSTORE_PATH"
+          ./gradlew :app:assembleEmptyRootSpike -PemptyRootSpike=true --no-configuration-cache "${args[@]}"
+
+      - name: Verify spike APK
+        env:
+          SIGNING_PROFILE: ${{ vars.EMPTY_ROOT_SPIKE_SIGNING || 'shelly' }}
+        run: |
+          apk=app/build/outputs/apk/emptyRootSpike/app-emptyRootSpike.apk
+          build_tools="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)"
+          "${build_tools}apksigner" verify --print-certs "$apk" | tee "$RUNNER_TEMP/empty-root-certs.txt"
+          if [[ "$SIGNING_PROFILE" == shelly ]]; then
+            grep -Fq 'certificate SHA-256 digest: d5f43923a8f60ed3418202db8d7747110bf691479954db9b31e1acfcf2747258' "$RUNNER_TEMP/empty-root-certs.txt"
+          fi
+          "${build_tools}aapt" dump badging "$apk" | grep "^package: name='ai.closepaw' "
+          "${build_tools}aapt" dump xmltree "$apk" AndroidManifest.xml > "$RUNNER_TEMP/empty-root-manifest.txt"
+          grep -F 'ai.closepaw.platform.virtualdisplay.EmptyRootFixtureActivity' "$RUNNER_TEMP/empty-root-manifest.txt"
+          python3 - "$apk" <<'PY'
+          import sys
+          from zipfile import ZipFile
+
+          with ZipFile(sys.argv[1]) as apk:
+              dex_files = [apk.read(name) for name in apk.namelist() if name.startswith("classes") and name.endswith(".dex")]
+          for marker in (b"Lai/closepaw/platform/virtualdisplay/EmptyRootFixtureActivity;", b"EmptyRootSpike\0"):
+              if not any(marker in dex for dex in dex_files):
+                  sys.exit(f"Spike APK is missing DEX marker {marker!r}")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: closepaw-empty-root-spike
+          path: |
+            app/build/outputs/apk/emptyRootSpike/app-emptyRootSpike.apk
+            ${{ runner.temp }}/empty-root-certs.txt
+          if-no-files-found: error
+          retention-days: 3

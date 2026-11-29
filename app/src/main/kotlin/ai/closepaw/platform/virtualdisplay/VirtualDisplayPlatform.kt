@@ -41,6 +41,8 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import rikka.shizuku.Shizuku
 
 /**
@@ -1422,6 +1424,32 @@ class VirtualDisplayPlatform(
             arbiter.withRunningLease { appController.showChrome() }
         } catch (e: PlatformNotRunningException) {
             ActionResult.Failure("Virtual display not running (${e.message})")
+        }
+    }
+
+    /** Spike-only read of the VD helper's raw rows before mapping discards fields. */
+    internal suspend fun logEmptyRootSpikeRows(pairId: Long, phase: String) {
+        val sample = JSONObject().put("pairId", pairId).put("phase", phase)
+        val rows = try {
+            arbiter.withRunningLease { running ->
+                sample.put("displayId", running.displayId)
+                withContext(Dispatchers.IO) { taskHelper.queryRows(running.displayId) }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+
+        val tag = "EmptyRootSpike"
+        Log.i(tag, sample.put("rowCount", rows?.size ?: JSONObject.NULL).toString())
+        rows?.forEach { row ->
+            Log.i(tag, sample
+                .put("taskId", row.taskId)
+                .put("topPackage", row.topPackage ?: JSONObject.NULL)
+                .put("basePackage", row.basePackage ?: JSONObject.NULL)
+                .put("packages", JSONArray(row.packages.sorted()))
+                .toString())
         }
     }
 
