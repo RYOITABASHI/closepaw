@@ -6,6 +6,7 @@ import android.provider.Settings
 import androidx.annotation.StringRes
 import ai.closepaw.R
 import ai.closepaw.app.AgentService
+import ai.closepaw.app.accessibilitySettingOn
 
 /**
  * Live permission state checks.
@@ -52,7 +53,8 @@ class PermissionStateMonitor(private val context: Context) {
      */
     fun deriveRepairModel(batteryWasDone: Boolean): PermissionRepairModel? =
         deriveRepairModel(
-            accessibilityEnabled = isAccessibilityEnabled(),
+            accessibilityEnabled = accessibilitySettingOn(context),
+            accessibilityBound = isAccessibilityEnabled(),
             overlayEnabled = isOverlayEnabled(),
             batteryIgnoringOptimizations = isBatteryOptimized(),
             batteryWasDone = batteryWasDone
@@ -64,10 +66,12 @@ class PermissionStateMonitor(private val context: Context) {
             accessibilityEnabled: Boolean,
             overlayEnabled: Boolean,
             batteryIgnoringOptimizations: Boolean,
-            batteryWasDone: Boolean
+            batteryWasDone: Boolean,
+            accessibilityBound: Boolean = false,
         ): PermissionRepairModel? {
             val model = PermissionRepairModel(
-                accessibilityMissing = !accessibilityEnabled,
+                // A setting that is still enabled covers the gap while Android rebinds the service.
+                accessibilityMissing = !accessibilityEnabled && !accessibilityBound,
                 overlayMissing = !overlayEnabled,
                 batteryMissing = batteryWasDone && !batteryIgnoringOptimizations
             )

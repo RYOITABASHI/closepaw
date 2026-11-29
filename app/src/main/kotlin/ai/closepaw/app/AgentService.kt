@@ -77,9 +77,15 @@ class AgentService : AccessibilityService() {
          */
         private val replacedTeardownScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
+        private val _accessibilityBound = MutableStateFlow(false)
+        internal val observedAccessibilityBound = _accessibilityBound.asStateFlow()
+
         @Volatile
         var instance: AgentService? = null
-            private set
+            private set(value) {
+                field = value
+                _accessibilityBound.value = value != null
+            }
 
         private val _effectivePlatformMode = MutableStateFlow<PlatformMode?>(null)
         val observedPlatformMode = _effectivePlatformMode.asStateFlow()

@@ -14,8 +14,11 @@ import ai.closepaw.ui.chat.ChatViewModel
 import ai.closepaw.ui.onboarding.OnboardingScreen
 import ai.closepaw.ui.theme.ClosePawTheme
 import android.content.Intent
+import android.database.ContentObserver
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -24,7 +27,10 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     companion object {
@@ -38,6 +44,11 @@ class MainActivity : ComponentActivity() {
     private var showSettings by mutableStateOf(false)
     private var pendingVoicePermissionRequest by mutableStateOf(false)
     private var repairModel by mutableStateOf<PermissionStateMonitor.PermissionRepairModel?>(null)
+    private val accessibilitySettingObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) {
+            repairModel = deriveRepairModel()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -62,6 +73,14 @@ class MainActivity : ComponentActivity() {
         val memoryStore = MemoryStore(java.io.File(filesDir, "memory"))
         val memoryEditGate = MemoryEditGate(AgentService.observedSessionState, lifecycleScope)
         val classifier = AppClassifierHolder.get(applicationContext)
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                AgentService.observedAccessibilityBound.collect {
+                    repairModel = deriveRepairModel()
+                }
+            }
+        }
 
         setContent {
             val onboarding = onboardingViewModel
@@ -125,6 +144,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        contentResolver.registerContentObserver(
+            Settings.Secure.getUriFor(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES),
+            false,
+            accessibilitySettingObserver,
+        )
         AgentService.instance?.onMainAppVisible()
     }
 
@@ -138,6 +162,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        contentResolver.unregisterContentObserver(accessibilitySettingObserver)
         AgentService.instance?.onMainAppHidden()
     }
 
