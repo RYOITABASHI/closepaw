@@ -8,5 +8,12 @@
             android:name=".ui.viewer.VirtualDisplayViewerActivity"
             android:exported="true"
             tools:replace="android:exported" />
+        <activity
+            android:name=".platform.virtualdisplay.EmptyRootFixtureActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:permission="android.permission.DUMP"
+            android:taskAffinity="ai.closepaw.emptyrootfixture"
+            android:theme="@android:style/Theme.NoDisplay" />
     </application>
 </manifest>
