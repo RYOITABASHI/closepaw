@@ -36,7 +36,7 @@ jobs:
         run: >
           ./gradlew :app:testDebugUnitTest
           --tests 'ai.closepaw.app.ShellyTrustedCallerTest'
-          --tests 'ai.closepaw.app.MainActivityIntentApplierSecurityTest'
+          --tests 'ai.closepaw.app.RetiredCredentialMigrationTest'
           --tests 'ai.closepaw.app.ShellyBackgroundRunTest'
           --tests 'ai.closepaw.app.ShellyResultCallbackTest'
           --tests 'ai.closepaw.app.OverlayLocationPolicyTest'
@@ -47,13 +47,13 @@ jobs:
           --tests 'ai.closepaw.app.MaintenancePolicyTest'
           --tests 'ai.closepaw.app.VirtualDisplayReadinessTest'
           --tests 'ai.closepaw.mcp.McpStatusTest'
-          --tests 'ai.closepaw.llm.EffectiveMaxCompletionTokensTest'
+          --tests 'ai.closepaw.app.RunRecoveryStoreTest'
           --tests 'ai.closepaw.app.BrainOwnershipTest'
           --tests 'ai.closepaw.app.BrainSessionAdmissionTest'
           --tests 'ai.closepaw.mcp.BrainSessionPolicyTest'
           --tests 'ai.closepaw.mcp.BrainTranscriptTest'
           --tests 'ai.closepaw.mcp.McpSessionToolsTest'
-          --tests 'ai.closepaw.session.SessionCoordinatorTest'
+          --tests 'ai.closepaw.session.SessionServicesCleanupTest'
 
   build:
     runs-on: ubuntu-latest
@@ -129,7 +129,7 @@ jobs:
           {
             echo "Self-built ClosePaw variant (branch \`${GITHUB_REF_NAME}\`, commit ${GITHUB_SHA})."
             echo
-            echo "Trusted-caller bypass of the External Goal dialog for requests proven to come from dev.shelly.terminal."
+            echo "The Shelly Save Draft receiver verifies trusted callers from dev.shelly.terminal."
             echo
             echo '```'
             cat certs.txt

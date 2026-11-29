@@ -29,11 +29,11 @@ text / shell tools: `run_goal` is the only way to make ClosePaw act.
 
 ## How a run joins the existing machinery
 
-`run_goal` → `AgentServiceMcpBackend` (`app/McpIntake.kt`) runs the same probes and
-`ShellyBackgroundRun.precheck` as `ShellyGoalReceiver` (main-display fallback never allowed), then
-calls `AgentService.startShellyRun(goal, VIRTUAL_DISPLAY, correlation = null, onTerminal)`. So the
-run gets the same virtual-display execution, invisible overlay, IME policy, task
-restore/deferral and notification. No Shelly correlation is passed, so nothing is sent to Shelly.
+The former `run_goal` flow ran readiness probes and `ShellyBackgroundRun.precheck` with
+main-display fallback disabled, then called
+`AgentService.startShellyRun(goal, VIRTUAL_DISPLAY, correlation = null, onTerminal)` for virtual-display
+execution, invisible overlay, IME policy, task restore/deferral and notification. This flow passed
+no Shelly correlation, so it sent no result to Shelly.
 
 `onTerminal` is fired by `AgentService` from the same report-once paths that send the Shelly
 result (`reportShellyResult`, `reportShellyStartFailure`, `reportShellyStartCancelled`), so STOP-ALL

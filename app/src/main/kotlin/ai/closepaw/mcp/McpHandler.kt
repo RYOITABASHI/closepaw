@@ -655,10 +655,10 @@ class McpHandler(
         private val SESSION_OP_TOOLS = buildJsonArray {
             add(sessionTool(TOOL_START_SESSION, "Starts an externally driven session.", "goal") {
                 put("goal", stringProp("What the session should accomplish."))
-                put("reqId", stringProp("Optional request ID correlation label recorded with the session. " +
-                    "No result callback is sent in this increment."))
-                put("nonce", stringProp("Optional nonce correlation label recorded with the session. " +
-                    "No result callback is sent in this increment."))
+                put("reqId", stringProp("Optional request ID for the result callback to Shelly. " +
+                    "Supply both reqId and nonce to enable the callback."))
+                put("nonce", stringProp("Optional nonce for the result callback to Shelly. " +
+                    "Supply both reqId and nonce to enable the callback."))
             })
             add(sessionTool(TOOL_OBSERVE, "Observes the current screen.") {
                 putJsonObject("includeImage") {

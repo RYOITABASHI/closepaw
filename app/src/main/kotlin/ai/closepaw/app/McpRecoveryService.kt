@@ -68,7 +68,8 @@ class McpRecoveryService : Service() {
             return START_NOT_STICKY
         }
         resident = true
-        Log.i(TAG, "MCP resident start: ${intent?.action ?: "sticky_restart"}")
+        val source = if (intent == null) "sticky_restart" else intent.action ?: "unspecified"
+        Log.i(TAG, "MCP resident start source=$source")
         if (watchdog?.isActive != true) {
             watchdog = scope.launch {
                 while (true) {

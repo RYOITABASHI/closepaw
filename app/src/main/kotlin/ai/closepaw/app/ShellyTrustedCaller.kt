@@ -58,7 +58,7 @@ object ShellyTrustedCaller {
     }
 
     /**
-     * Sender identity check for the background broadcast entry point ([ShellyGoalReceiver]).
+     * Sender identity check for the Save Draft broadcast ([ShellySaveDraftReceiver]).
      *
      * A caller token alone only proves that *some* PendingIntent created by Shelly was attached;
      * Shelly-created PendingIntents can leak (e.g. notification actions visible to
