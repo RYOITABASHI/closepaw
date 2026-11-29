@@ -18,6 +18,8 @@ internal class ShizukuActivityTaskTransport(
                 private const val TAG = "ShizukuActivityTask"
                 /** WindowConfiguration.WINDOWING_MODE_PINNED (hidden). */
                 private const val WINDOWING_MODE_PINNED = 2
+                /** WindowConfiguration.ACTIVITY_TYPE_HOME (hidden). */
+                private const val ACTIVITY_TYPE_HOME = 2
                 /** Calls through Shizuku run as the shell user, whose package this is. */
                 private const val SHELL_PACKAGE = "com.android.shell"
                 /** UserHandle.USER_CURRENT (hidden): `am start`'s default target user. */
@@ -50,9 +52,7 @@ internal class ShizukuActivityTaskTransport(
                         rootTaskInfos.forEach { info ->
                                 val taskId = rootTaskId(info)
                                 if (taskId in keepTaskIds) {
-                                        // A user task that could not be moved back: let the
-                                        // display release hand it back instead of destroying it.
-                                        Log.w(TAG, "VD task cleanup: keeping displaced task $taskId")
+                                        Log.w(TAG, "VD task cleanup: keeping task $taskId until release")
                                 } else if (removeTask(proxy, taskId)) {
                                         removed++
                                 }
@@ -85,6 +85,18 @@ internal class ShizukuActivityTaskTransport(
                 } catch (e: Exception) {
                         Log.w(TAG, "root task query failed: displayId=$displayId err=${e.summary()}")
                         null
+                }
+        }
+
+        fun homeRootTaskIdsOnDisplay(displayId: Int): Set<Int> {
+                if (displayId < 0) return emptySet()
+                return try {
+                        getAllRootTaskInfosOnDisplay(activityTaskManagerProxy(), displayId)
+                                .filter { windowConfigurationValue(it, "getActivityType") == ACTIVITY_TYPE_HOME }
+                                .mapTo(mutableSetOf(), ::rootTaskId)
+                } catch (e: Exception) {
+                        Log.w(TAG, "home root task query failed: displayId=$displayId err=${e.summary()}")
+                        emptySet()
                 }
         }
 
@@ -254,7 +266,8 @@ internal class ShizukuActivityTaskTransport(
                         (fieldOrNull(info, "topActivity") as? android.content.ComponentName)?.packageName
                                 ?: (fieldOrNull(info, "baseActivity") as? android.content.ComponentName)
                                         ?.packageName
-                return DisplayTask(taskId = taskId, packageName = pkg, pinned = windowingMode(info) == WINDOWING_MODE_PINNED)
+                val pinned = windowConfigurationValue(info, "getWindowingMode") == WINDOWING_MODE_PINNED
+                return DisplayTask(taskId = taskId, packageName = pkg, pinned = pinned)
         }
 
         private fun fieldOrNull(target: Any, name: String): Any? =
@@ -264,11 +277,11 @@ internal class ShizukuActivityTaskTransport(
                         null
                 }
 
-        private fun windowingMode(info: Any): Int? {
+        private fun windowConfigurationValue(info: Any, getter: String): Int? {
                 return try {
                         val config = fieldOrNull(info, "configuration") ?: return null
                         val windowConfig = config.javaClass.getField("windowConfiguration").get(config) ?: return null
-                        windowConfig.javaClass.getMethod("getWindowingMode").invoke(windowConfig) as? Int
+                        windowConfig.javaClass.getMethod(getter).invoke(windowConfig) as? Int
                 } catch (_: Exception) {
                         null
                 }
