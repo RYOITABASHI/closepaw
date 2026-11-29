@@ -20,8 +20,8 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 /**
- * Non-UI entry for the fixed draft routine. Same proof of origin as [ShellyGoalReceiver]: a
- * [ShellyTrustedCaller] token plus, on API 34+, the broadcast's shared sender identity. Below API
+ * Non-UI entry for the fixed draft routine. Proof of origin uses a [ShellyTrustedCaller] token
+ * plus, on API 34+, the broadcast's shared sender identity. Below API
  * 34, where the sender cannot be named, the request must instead be an approved-draft snapshot URI
  * carrying no grant of its own ([ShellySaveDraft.legacySenderProofOk]). The
  * request has no goal text: `platform`, the Substack subdomain and the file's SHA-256 are extras,

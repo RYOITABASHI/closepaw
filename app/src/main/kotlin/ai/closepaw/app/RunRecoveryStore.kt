@@ -126,6 +126,7 @@ internal class RunRecoveryStore(
 
     @Synchronized
     fun recover(dispatch: (ShellyResultCallback.Payload) -> Boolean) {
+        Log.i(TAG, "Run recovery sweep orphaned=${orphaned.size} pendingCallbacks=${replay.size}")
         for (handle in orphaned.toList()) {
             val record = records.getValue(handle)
             // Time since this store opened is a lower bound on prior-process record age.
@@ -138,6 +139,7 @@ internal class RunRecoveryStore(
                 callbackPending = record.correlation != null,
             )
             if (save(handle, terminal)) {
+                Log.i(TAG, "Recovered run handle=$handle status=failed reason=process_lost")
                 orphaned.remove(handle)
                 if (terminal.callbackPending) replay.add(handle)
             }
