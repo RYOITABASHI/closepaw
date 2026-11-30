@@ -59,11 +59,15 @@ internal class McpDeviceOps(private val app: Context, private val audit: (String
         else -> error("Unknown typed operation")
     }
 
-    internal fun enableWirelessDebugging() {
+    internal fun enableWirelessDebugging() = setWirelessDebugging(true)
+
+    internal fun disableWirelessDebugging() = setWirelessDebugging(false)
+
+    private fun setWirelessDebugging(enabled: Boolean) {
         secureSetting(buildJsonObject {
             put("action", "put")
             put("key", ADB_WIFI_ENABLED)
-            put("value", "1")
+            put("value", if (enabled) "1" else "0")
         })
     }
 

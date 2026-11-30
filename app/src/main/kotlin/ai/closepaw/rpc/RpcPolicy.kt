@@ -1,0 +1,79 @@
+package ai.closepaw.rpc
+
+import kotlin.random.Random
+
+enum class RpcState { DISABLED, WAIT_NETWORK, CONNECTING, ACTIVE, BACKOFF, AUTH_BLOCKED, SUSPENDED, DRAINING }
+
+internal enum class RpcLifecycleEvent {
+    ENABLE, DISABLE, NETWORK_READY, NETWORK_LOST, NETWORK_CHANGED, DRAINED,
+    WELCOME, AUTH_FAILURE, IO_FAILURE, RETRY_TIMER, EXPLICIT_RETRY, STOP_ALL, RESUME,
+}
+
+internal class RpcLifecycle(initial: RpcState = RpcState.DISABLED) {
+    var state = initial
+        private set
+
+    fun move(event: RpcLifecycleEvent) {
+        state = when (event) {
+            RpcLifecycleEvent.ENABLE -> if (state == RpcState.DISABLED) RpcState.WAIT_NETWORK else state
+            RpcLifecycleEvent.DISABLE -> RpcState.DISABLED
+            RpcLifecycleEvent.NETWORK_READY -> if (state == RpcState.WAIT_NETWORK) RpcState.CONNECTING else state
+            RpcLifecycleEvent.NETWORK_LOST -> when (state) {
+                RpcState.CONNECTING, RpcState.ACTIVE, RpcState.BACKOFF, RpcState.DRAINING -> RpcState.WAIT_NETWORK
+                else -> state
+            }
+            RpcLifecycleEvent.NETWORK_CHANGED -> if (state == RpcState.ACTIVE) RpcState.DRAINING else state
+            RpcLifecycleEvent.DRAINED -> if (state == RpcState.DRAINING) RpcState.CONNECTING else state
+            RpcLifecycleEvent.WELCOME -> if (state == RpcState.CONNECTING) RpcState.ACTIVE else state
+            RpcLifecycleEvent.AUTH_FAILURE -> when (state) {
+                RpcState.WAIT_NETWORK, RpcState.CONNECTING, RpcState.ACTIVE, RpcState.BACKOFF,
+                RpcState.SUSPENDED -> RpcState.AUTH_BLOCKED
+                else -> state
+            }
+            RpcLifecycleEvent.IO_FAILURE -> when (state) {
+                RpcState.CONNECTING, RpcState.ACTIVE -> RpcState.BACKOFF
+                else -> state
+            }
+            RpcLifecycleEvent.RETRY_TIMER -> if (state == RpcState.BACKOFF) RpcState.CONNECTING else state
+            RpcLifecycleEvent.EXPLICIT_RETRY -> when (state) {
+                RpcState.AUTH_BLOCKED, RpcState.ACTIVE, RpcState.BACKOFF -> RpcState.CONNECTING
+                else -> state
+            }
+            RpcLifecycleEvent.STOP_ALL -> when (state) {
+                RpcState.WAIT_NETWORK, RpcState.CONNECTING, RpcState.ACTIVE, RpcState.BACKOFF,
+                RpcState.DRAINING -> RpcState.SUSPENDED
+                else -> state
+            }
+            RpcLifecycleEvent.RESUME -> if (state == RpcState.SUSPENDED) RpcState.WAIT_NETWORK else state
+        }
+    }
+}
+
+internal object RpcTiming {
+    const val HEARTBEAT_TIMEOUT_MS = 105_000L
+    fun stable(activeMs: Long) = activeMs >= 600_000L
+
+    fun backoff(attempt: Int, retryAfterMs: Long?, random: (Long) -> Long = ::sample): Long =
+        retryAfterMs?.coerceAtLeast(0) ?: random(minOf(300_000L, 1_000L shl attempt.coerceIn(0, 9)))
+
+    fun heartbeat(random: (Long) -> Long = ::sample): Long = 40_500L + random(9_000L)
+
+    private fun sample(inclusiveUpper: Long) = Random.nextLong(inclusiveUpper + 1)
+}
+
+internal class RpcEpoch {
+    private var highWater = -1L
+    var current: Long? = null
+        private set
+
+    fun adopt(epoch: Long): Boolean {
+        if (epoch < 0 || epoch < highWater) return false
+        highWater = epoch
+        current = epoch
+        return true
+    }
+
+    fun invalidate() { current = null }
+
+    fun accepts(epoch: Long?): Boolean = current != null && (epoch == null || epoch == current)
+}
