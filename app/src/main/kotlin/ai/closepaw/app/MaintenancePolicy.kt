@@ -58,21 +58,9 @@ internal enum class ShizukuHealDisposition {
 }
 
 internal const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
-internal const val SHIZUKU_START_SCRIPT_PATH = "/sdcard/Android/data/$SHIZUKU_PACKAGE/start.sh"
-
-/**
- * How the server is started. EXTRACTED_LIBS runs app_process directly with the installer-extracted
- * native libraries (the starter's `base.apk!/lib` path cannot load DEFLATED libraries).
- * START_SCRIPT is kept only for installs whose libraries were not extracted.
- */
-internal enum class ShizukuStartRoute(val code: String) {
-    EXTRACTED_LIBS("extracted_libs"),
-    START_SCRIPT("start_script"),
-}
-
 internal sealed interface ShizukuRouteProbe {
     /** [installKey] is the Shizuku codePath; it changes whenever the APK is replaced. */
-    data class Available(val route: ShizukuStartRoute, val installKey: String?) : ShizukuRouteProbe
+    data class Available(val installKey: String) : ShizukuRouteProbe
     data object Missing : ShizukuRouteProbe
 }
 
@@ -82,7 +70,8 @@ internal sealed interface ShizukuStartOutcome {
     data object RouteGone : ShizukuStartOutcome
     /** The new server died with the deflated-library signature. Not retryable until the APK changes. */
     data class TerminalLinkError(val installKey: String?) : ShizukuStartOutcome
-    data class Died(val starterFatal: Boolean) : ShizukuStartOutcome
+    data object Died : ShizukuStartOutcome
+    data object StartDenied : ShizukuStartOutcome
     data object Unparsed : ShizukuStartOutcome
 }
 
@@ -90,7 +79,7 @@ internal enum class ShizukuHealPlan {
     NO_OP, START;
 
     companion object {
-        private const val MIN_ATTEMPT_INTERVAL_MS = 5 * 60_000L
+        internal const val MIN_ATTEMPT_INTERVAL_MS = 5 * 60_000L
         internal const val MAX_ATTEMPTS_PER_HOUR = 4
         internal const val MAX_PING_AGE_MS = 2_000L
         const val HEAL_ABORT_MARKER = "HEAL_ABORT_IDENTITY"
@@ -132,7 +121,7 @@ internal enum class ShizukuHealPlan {
         const val STARTED_MARKER = "HEAL_STARTED"
         const val TERMINAL_LINK_MARKER = "HEAL_TERMINAL_LINK"
         const val DIED_MARKER = "HEAL_DIED"
-        const val STARTER_FATAL_MARKER = "HEAL_STARTER_FATAL"
+        const val START_DENIED_MARKER = "HEAL_START_DENIED"
 
         /** Only Shizuku's own native-library failure is terminal, never another app's crash. */
         const val TERMINAL_LINK_SIGNATURE =
@@ -156,32 +145,14 @@ internal enum class ShizukuHealPlan {
         const val START_ROUTE_PROBE_COMMAND: String =
             "$RESOLVE_INSTALL_FRAGMENT; " +
                 "if [ -n \"\$lib\" ]; then echo \"EXTRACTED \$cp\"; " +
-                "elif [ -f $SHIZUKU_START_SCRIPT_PATH ]; then echo \"SCRIPT \$cp\"; " +
                 "else echo MISSING; fi"
 
         fun parseStartRoute(output: String): ShizukuRouteProbe? {
             val value = output.trim()
             if (value == "MISSING") return ShizukuRouteProbe.Missing
-            val route = when (value.substringBefore(' ')) {
-                "EXTRACTED" -> ShizukuStartRoute.EXTRACTED_LIBS
-                "SCRIPT" -> ShizukuStartRoute.START_SCRIPT
-                else -> return null
-            }
-            if (value.contains('\n')) return null
-            val key = value.substringAfter(' ', "").trim().takeIf { it.startsWith("/data/app/") }
-            if (route == ShizukuStartRoute.EXTRACTED_LIBS && key == null) return null
-            return ShizukuRouteProbe.Available(route, key)
-        }
-
-        private fun startFragment(route: ShizukuStartRoute): String = when (route) {
-            // setsid detaches the server from the adb shell session (R14 drill C, measured 2026-11-24).
-            ShizukuStartRoute.EXTRACTED_LIBS ->
-                "[ -n \"\$lib\" ] || { echo $ROUTE_GONE_MARKER; exit 0; }; " +
-                    EXTRACTED_START_COMMAND
-            // start.sh exits 0 even when the starter fails, so its output is scanned instead.
-            ShizukuStartRoute.START_SCRIPT ->
-                "[ -f $SHIZUKU_START_SCRIPT_PATH ] || { echo $ROUTE_GONE_MARKER; exit 0; }; " +
-                    "sh $SHIZUKU_START_SCRIPT_PATH </dev/null 8>&- 9>&- 2>&1 | grep -q '^fatal:' && echo $STARTER_FATAL_MARKER"
+            if (!value.startsWith("EXTRACTED ") || value.contains('\n')) return null
+            val key = value.removePrefix("EXTRACTED ").trim()
+            return key.takeIf { it.startsWith("/data/app/") }?.let { ShizukuRouteProbe.Available(it) }
         }
 
         /**
@@ -189,7 +160,7 @@ internal enum class ShizukuHealPlan {
          * long-lived server never holds the start or watchdog lock.
          */
         const val EXTRACTED_START_COMMAND: String =
-            "{ setsid /system/bin/app_process -Djava.class.path=\"\$cp/base.apk\" " +
+            "{ CLASSPATH=\"\$cp/base.apk\" setsid /system/bin/app_process -Djava.class.path=\"\$cp/base.apk\" " +
                 "-Dshizuku.library.path=\"\$lib\" /system/bin --nice-name=shizuku_server " +
                 "rikka.shizuku.server.ShizukuService </dev/null >/dev/null 2>&1 8>&- 9>&- & }"
 
@@ -210,13 +181,16 @@ internal enum class ShizukuHealPlan {
          * one, and reports what happened. Success is judged by a live server pid (and later the
          * binder), never by an exit code. A live server is never killed.
          */
-        fun buildHealCommand(route: ShizukuStartRoute): String =
+        fun buildHealCommand(authority: String): String =
             "{ $ACQUIRE_START_LOCK; [ \"\$lk\" = 1 ] || { echo $HEAL_ABORT_MARKER; exit 0; }; " +
+                "$RESOLVE_INSTALL_FRAGMENT; " +
+                "[ -n \"\$lib\" ] || { echo $ROUTE_GONE_MARKER; exit 0; }; " +
                 "current=\$($IDENTITY_PROBE_COMMAND) || current=; " +
                 "case \"\$current\" in ABSENT) ;; *) echo $HEAL_ABORT_MARKER; exit 0;; esac; " +
-                "$RESOLVE_INSTALL_FRAGMENT; " +
                 "t0=\$(date '+%m-%d %H:%M:%S.000'); " +
-                "${startFragment(route)}; " +
+                "${HealWatchdogPlan.startAuthorization(authority, requireActive = true)} || " +
+                "{ echo $START_DENIED_MARKER; exit 0; }; " +
+                "$EXTRACTED_START_COMMAND; " +
                 "sleep 3; pid=\$(pidof shizuku_server 2>/dev/null); " +
                 "if [ -n \"\$pid\" ]; then echo \"$STARTED_MARKER \$pid\"; " +
                 "elif logcat -b crash -d -T \"\$t0\" 2>/dev/null | grep -qE '$TERMINAL_LINK_SIGNATURE'; " +
@@ -236,7 +210,8 @@ internal enum class ShizukuHealPlan {
                 val key = line.removePrefix(TERMINAL_LINK_MARKER).trim().takeIf { it.startsWith("/data/app/") }
                 return ShizukuStartOutcome.TerminalLinkError(key)
             }
-            if (DIED_MARKER in lines) return ShizukuStartOutcome.Died(starterFatal = STARTER_FATAL_MARKER in lines)
+            if (START_DENIED_MARKER in lines) return ShizukuStartOutcome.StartDenied
+            if (DIED_MARKER in lines) return ShizukuStartOutcome.Died
             return ShizukuStartOutcome.Unparsed
         }
 
@@ -265,7 +240,9 @@ internal enum class ShizukuHealPlan {
             channelPaired: Boolean,
             attemptsInLastHour: Int,
             msSinceLastAttempt: Long?,
+            stopped: Boolean = false,
         ): ShizukuHealPlan = when {
+            stopped -> NO_OP
             binderAlive -> NO_OP
             vdSessionActive -> NO_OP
             !channelPaired -> NO_OP
@@ -419,7 +396,27 @@ internal object ExternalSelfRestartPlan {
  * A live server is never killed. One instance at a time (pid file + cmdline check).
  */
 internal object HealWatchdogPlan {
-    const val NAME = "closepaw-heal-watchdog-v1"
+    const val NAME = "closepaw-heal-watchdog-v2"
+    private const val LEGACY_NAME = "closepaw-heal-watchdog-v1"
+    private const val ENSURE_INTERVAL_MS = 10 * 60_000L
+    const val START_METHOD = "authorizeShizukuStart"
+    const val REQUIRE_ACTIVE = "maintenance"
+
+    fun ensureDue(connected: Boolean, reconnected: Boolean, nowMs: Long, lastEnsureMs: Long?): Boolean =
+        connected && (reconnected || lastEnsureMs == null || nowMs - lastEnsureMs >= ENSURE_INTERVAL_MS)
+
+    fun startDecision(stopped: Boolean?, requireActive: Boolean): String = when {
+        stopped == true -> "stopped"
+        stopped == null && requireActive -> "maintenance_inactive"
+        else -> ExternalSelfRestartPlan.GO
+    }
+
+    fun startAuthorization(authority: String, requireActive: Boolean): String {
+        require(authority.matches(Regex("[A-Za-z0-9_.]+")))
+        val arg = if (requireActive) " --arg $REQUIRE_ACTIVE" else ""
+        return "reply=\$(timeout 5 content call --uri content://$authority --method $START_METHOD$arg 2>/dev/null) && " +
+            "[ \"\$reply\" = 'Result: Bundle[{$DECISION_KEY=${ExternalSelfRestartPlan.GO}}]' ]"
+    }
     const val PID_FILE = "/data/local/tmp/closepaw-heal-watchdog.pid"
     const val LOG_FILE = "/data/local/tmp/closepaw-heal-watchdog.log"
     /** Held (flock on fd 9) for the watchdog's whole life; a second instance exits at once. */
@@ -441,6 +438,20 @@ internal object HealWatchdogPlan {
     const val TRANSIENT_DECISIONS = "${ExternalSelfRestartPlan.HEAL_IN_FLIGHT}|maintenance_inactive"
     const val RETRY_MAX = 6
     const val RETRY_S = 5
+    private const val ATTEMPT_INTERVAL_S = ShizukuHealPlan.MIN_ATTEMPT_INTERVAL_MS / 1_000
+    private const val ATTEMPT_WINDOW_S = ATTEMPT_WINDOW_MS / 1_000
+
+    fun parseLaunch(output: String): Pair<Boolean, Int>? {
+        val fields = output.trim().split(' ')
+        if (fields.size != 2) return null
+        val started = when (fields[0]) {
+            STARTED_MARKER -> true
+            RUNNING_MARKER -> false
+            else -> return null
+        }
+        val pid = fields[1].toIntOrNull()?.takeIf { it > 0 } ?: return null
+        return started to pid
+    }
 
     fun script(restartScript: String, authority: String): String {
         require(authority.matches(Regex("[A-Za-z0-9_.]+")))
@@ -448,23 +459,38 @@ internal object HealWatchdogPlan {
             {
             flock -n 9 || exit 0;
             PIDF=$PID_FILE; LOG=$LOG_FILE; echo §§ > "§PIDF";
-            log() { echo "§(date +%m-%d_%H:%M:%S) §*" >> "§LOG"; if [ "§(wc -c < "§LOG")" -gt 65536 ]; then tail -c 32768 "§LOG" > "§LOG.t" && mv "§LOG.t" "§LOG"; fi; };
-            ask() { r=§(content call --uri content://$authority --method $METHOD 2>&1); last=§(echo "§r" | grep -o '$DECISION_KEY=[a-z_]*' | head -n 1 | cut -d= -f2); case "§r" in *$DECISION_KEY=${ExternalSelfRestartPlan.GO}*) log "selfRestart go (§1)"; $restartScript; log "restart sequence done";; *$DECISION_KEY=${ExternalSelfRestartPlan.NOT_NEEDED}*) ;; *) log "selfRestart §(echo "§r" | grep -o '$DECISION_KEY=[a-z_]*' | head -n 1) (§1)";; esac; };
+            log() { echo "§(date +%s) watchdog_pid=§§ §*" >> "§LOG"; if [ "§(wc -c < "§LOG")" -gt 65536 ]; then tail -c 32768 "§LOG" > "§LOG.t" && mv "§LOG.t" "§LOG"; fi; };
+            ask() { r=§(timeout 5 content call --uri content://$authority --method $METHOD 2>&1) || r=; last=§(echo "§r" | grep -o '$DECISION_KEY=[a-z_]*' | head -n 1 | cut -d= -f2); case "§r" in 'Result: Bundle[{$DECISION_KEY=${ExternalSelfRestartPlan.GO}}]') log "selfRestart go (§1)"; $restartScript; log "restart sequence done";; 'Result: Bundle[{$DECISION_KEY=${ExternalSelfRestartPlan.NOT_NEEDED}}]') log "binder ready server_pid=§(pidof shizuku_server) (§1)";; *) log "selfRestart §(echo "§r" | grep -o '$DECISION_KEY=[a-z_]*' | head -n 1) (§1)";; esac; };
             retry_ask() { t=0; while :; do ask "§1"; case "§last" in $TRANSIENT_DECISIONS) t=§((t+1)); [ "§t" -ge $RETRY_MAX ] && break; sleep $RETRY_S;; *) break;; esac; done; };
-            log "start pid=§§"; absent=0; n=0;
+            log "start"; absent_since=; n=0; next_start=0; attempts=;
             while :; do
-              if pidof shizuku_server >/dev/null 2>&1; then absent=0;
-              else absent=§((absent+$LOOP_S));
-                if [ "§absent" -ge $ABSENT_GRACE_S ]; then absent=0; started=0;
-                  { ${ShizukuHealPlan.ACQUIRE_START_LOCK}; if [ "§lk" = 1 ]; then
-                      ${ShizukuHealPlan.RESOLVE_INSTALL_FRAGMENT};
-                      if [ -n "§lib" ] && ! pidof shizuku_server >/dev/null 2>&1; then
-                        ${ShizukuHealPlan.EXTRACTED_START_COMMAND.replace("$", "§")};
-                        sleep 4;
-                        if pidof shizuku_server >/dev/null 2>&1; then started=1; log "shizuku started pid=§(pidof shizuku_server)"; else log "shizuku start failed"; fi;
-                      else log "start skipped (no extracted libs or server back)"; fi;
-                    else log "start lock busy"; fi; } 8>>${ShizukuHealPlan.START_LOCK_FILE};
-                  if [ "§started" = 1 ]; then sleep 6; retry_ask after_start; fi;
+              read -r uptime idle < /proc/uptime; now=§{uptime%%.*};
+              if pidof shizuku_server >/dev/null 2>&1; then absent_since=;
+              elif [ -n "§now" ]; then
+                absent_since=§{absent_since:-§now};
+                if [ "§((now-absent_since))" -ge $ABSENT_GRACE_S ] && [ "§now" -ge "§next_start" ]; then
+                  absent_since=; started=0; recent=; count=0;
+                  for at in §attempts; do
+                    if [ "§((now-at))" -lt $ATTEMPT_WINDOW_S ]; then recent="§recent §at"; count=§((count+1)); fi;
+                  done;
+                  attempts=§recent;
+                  if [ "§count" -lt ${ShizukuHealPlan.MAX_ATTEMPTS_PER_HOUR} ]; then
+                    { ${ShizukuHealPlan.ACQUIRE_START_LOCK}; if [ "§lk" = 1 ]; then
+                        ${ShizukuHealPlan.RESOLVE_INSTALL_FRAGMENT};
+                        current=§(${ShizukuHealPlan.IDENTITY_PROBE_COMMAND});
+                        if [ -n "§lib" ] && [ "§current" = ABSENT ]; then
+                          if ${startAuthorization(authority, requireActive = false)}; then
+                            read -r uptime idle < /proc/uptime; now=§{uptime%%.*};
+                            attempts="§attempts §now"; next_start=§((now+$ATTEMPT_INTERVAL_S));
+                            ${ShizukuHealPlan.EXTRACTED_START_COMMAND};
+                            sleep 4;
+                            server_pid=§(pidof shizuku_server 2>/dev/null);
+                            if [ -n "§server_pid" ]; then started=1; log "shizuku started server_pid=§server_pid"; else log "shizuku start failed"; fi;
+                          else log "start authorization denied"; fi;
+                        else log "start skipped (no extracted libs or server identity not absent)"; fi;
+                      else log "start lock busy"; fi; } 8>>${ShizukuHealPlan.START_LOCK_FILE};
+                    if [ "§started" = 1 ]; then sleep 6; retry_ask after_start; fi;
+                  fi;
                 fi;
               fi;
               n=§((n+1)); if [ "§n" -ge $CHECK_EVERY_LOOPS ]; then n=0; if pidof shizuku_server >/dev/null 2>&1; then ask periodic; [ "§last" = ${ExternalSelfRestartPlan.HEAL_IN_FLIGHT} ] && n=${CHECK_EVERY_LOOPS - 1}; fi; fi;
@@ -474,10 +500,20 @@ internal object HealWatchdogPlan {
         """.trimIndent().replace("\n", " ").replace("§", "$")
     }
 
-    /** Starts the watchdog unless one is already alive. Survives the channel's early close (H-3 form). */
-    fun launchCommand(script: String): String =
-        "p=\$(cat $PID_FILE 2>/dev/null); " +
-            "if [ -n \"\$p\" ] && grep -q $NAME /proc/\$p/cmdline 2>/dev/null; then echo $RUNNING_MARKER; " +
-            "else ( nohup setsid sh -c ${SelfRestartPlan.shellQuote(script)} $NAME </dev/null >/dev/null 2>&1 & ) ; " +
-            "sleep 1; echo $STARTED_MARKER; fi"
+    /** Replaces the pre-authorization watchdog, then verifies the PID published under fd 9. */
+    fun launchCommand(script: String): String = """
+        matches() {
+          case "§p" in ''|0|*[!0-9]*) return 1;; esac;
+          [ "§(tr '\000' '\n' 2>/dev/null < /proc/§p/cmdline | tail -n 1)" = "§1" ];
+        };
+        p=§(cat $PID_FILE 2>/dev/null);
+        if matches $NAME; then echo "$RUNNING_MARKER §p"; exit 0; fi;
+        if matches $LEGACY_NAME; then kill -TERM "§p" || exit 1; fi;
+        ( nohup setsid sh -c ${SelfRestartPlan.shellQuote(script)} $NAME </dev/null >/dev/null 2>&1 & );
+        for i in 1 2 3; do
+          sleep 1; p=§(cat $PID_FILE 2>/dev/null);
+          if matches $NAME; then echo "$STARTED_MARKER §p"; exit 0; fi;
+        done;
+        exit 1
+    """.trimIndent().replace("§", "$")
 }

@@ -59,7 +59,7 @@ object RpcStopAllSignal {
      */
     fun evaluateFromApp() {
         if (raised) return
-        val stopped = McpMaintenance.active?.isAdbWifiHealStopped() ?: return
+        val stopped = McpMaintenance.active?.automaticHealingStopped ?: return
         if (stopped) raise() else state.transition(false)
     }
 }

@@ -7,6 +7,7 @@ import ai.closepaw.platform.virtualdisplay.ShizukuClient
 import ai.closepaw.platform.virtualdisplay.ShizukuHealGate
 import ai.closepaw.platform.virtualdisplay.VirtualDisplayPlatform
 import android.content.Context
+import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
@@ -56,25 +57,25 @@ internal class McpMaintenance(
     @Volatile private var unreachableIdentity: ShizukuServerIdentity.Present? = null
     private var lastTerminalCheckMs: Long? = null
     private var lastWatchdogEnsureMs: Long? = null
+    private var lastWatchdogAttemptMs: Long? = null
+    private var lastWatchdogConnectionMs: Long? = null
+    private val healAuthority = "${app.packageName}.mcpcredential"
     private val shizukuBinderReceivedListener = Shizuku.OnBinderReceivedListener {
         lastShizukuPing = ShizukuPingSample(true, SystemClock.elapsedRealtime())
-        if (unreachableIdentity != null) {
-            unreachableIdentity = null
-            recordHeal("shizuku_binder_reacquired")
-        }
+        unreachableIdentity = null
+        recordHeal("shizuku_binder_reacquired")
     }
     private val healPrefs by lazy { app.getSharedPreferences(HEAL_PREFS, Context.MODE_PRIVATE) }
     private val shizukuAttempts = ArrayDeque<Long>()
     private val adbWifiAttempts = ArrayDeque<Long>()
     private val deviceOps = McpDeviceOps(app) { Log.i(TAG, it) }
-    @Volatile private var adbWifiHealStopped = false
+    // The shell watchdog consults this same lifetime latch through the local provider.
+    @Volatile internal var automaticHealingStopped = false
+        private set
 
-    // STOP-ALL disarms automatic wireless debugging recovery for this maintenance lifetime.
-    fun stopAdbWifiHeal() {
-        adbWifiHealStopped = true
+    fun stopAutomaticHealing() {
+        automaticHealingStopped = true
     }
-
-    internal fun isAdbWifiHealStopped(): Boolean = adbWifiHealStopped
 
     private data class Check(val atMs: Long, val accessibility: String, val adb: String, val shizuku: String)
     private data class Heal(val atMs: Long, val detail: String)
@@ -111,13 +112,14 @@ internal class McpMaintenance(
         put("adbConnected", channel.isConnected())
     }
 
-    private fun recordHeal(detail: String) {
-        lastHeal = Heal(System.currentTimeMillis(), detail)
-        Log.i(TAG, detail)
+    private fun recordHeal(detail: String, evidence: String? = null) {
+        val now = System.currentTimeMillis()
+        lastHeal = Heal(now, detail)
+        Log.i(TAG, "$detail at_ms=$now app_pid=${Process.myPid()}${evidence?.let { " $it" }.orEmpty()}")
     }
 
     fun stop() {
-        stopAdbWifiHeal()
+        stopAutomaticHealing()
         if (active === this) active = null
         try {
             shizuku.removeBinderDeadListener(shizukuBinderDeadListener)
@@ -143,6 +145,7 @@ internal class McpMaintenance(
      */
     @Synchronized
     fun requestExternalSelfRestart(): String {
+        if (automaticHealingStopped) return "stopped"
         val now = System.currentTimeMillis()
         val history = SelfRestartPlan.parseHistory(healPrefs.getString(PREF_SELF_RESTART_HISTORY, null))
         val decision = ExternalSelfRestartPlan.decide(
@@ -179,22 +182,37 @@ internal class McpMaintenance(
     /** Starts the layer-2 watchdog over the adb channel while it is available (idempotent). */
     private suspend fun ensureWatchdog() {
         val now = SystemClock.elapsedRealtime()
-        if (lastWatchdogEnsureMs?.let { now - it < WATCHDOG_ENSURE_INTERVAL_MS } == true) return
-        lastWatchdogEnsureMs = now
+        val connected = channel.isConnected()
+        val connectionMs = if (connected) channel.portStatus().lastSuccessfulAt else null
+        if (!connected) {
+            lastWatchdogEnsureMs = null
+            lastWatchdogAttemptMs = null
+        }
+        val reconnected = connectionMs != lastWatchdogConnectionMs
+        if (reconnected) lastWatchdogEnsureMs = null
+        if (!HealWatchdogPlan.ensureDue(connected, reconnected, now, lastWatchdogEnsureMs)) return
+        if (!reconnected && lastWatchdogAttemptMs?.let { now - it < McpRecoveryService.CHECK_INTERVAL_MS } == true) return
+        lastWatchdogConnectionMs = connectionMs
+        lastWatchdogAttemptMs = now
         val script = HealWatchdogPlan.script(
             SelfRestartPlan.restartScript(
                 app.packageName,
                 AccessibilityServiceSetting.AGENT,
                 aliases = listOf(AccessibilityServiceSetting.AGENT_SHORT),
             ),
-            "${app.packageName}.mcpcredential",
+            healAuthority,
         )
         val result = channel.exec(HealWatchdogPlan.launchCommand(script), WATCHDOG_LAUNCH_TIMEOUT_MS)
-        when {
-            result.stdout.contains(HealWatchdogPlan.STARTED_MARKER) -> recordHeal("heal_watchdog_started")
-            result.stdout.contains(HealWatchdogPlan.RUNNING_MARKER) -> Log.i(TAG, "heal_watchdog_running")
-            else -> Log.w(TAG, "heal_watchdog_launch_unclear rc=${result.exitCode}")
+        val watchdog = if (result.exitCode == 0 && !result.truncated) {
+            HealWatchdogPlan.parseLaunch(result.stdout)
+        } else null
+        if (watchdog == null) {
+            Log.w(TAG, "heal_watchdog_launch_unclear rc=${result.exitCode}")
+            return
         }
+        lastWatchdogEnsureMs = now
+        val (started, pid) = watchdog
+        recordHeal(if (started) "heal_watchdog_started" else "heal_watchdog_running", "watchdog_pid=$pid")
     }
 
     /** Reports whether a self restart dispatched by the previous process brought the binder back. */
@@ -231,6 +249,7 @@ internal class McpMaintenance(
                         }
                     }
                 }
+                checkStep("watchdog") { ensureWatchdog(); "ok" }
                 val shizukuState = checkStep("shizuku") {
                     healShizuku()
                     when {
@@ -238,9 +257,6 @@ internal class McpMaintenance(
                         !shizuku.hasPermission() -> "permission_missing"
                         else -> "ready"
                     }
-                }
-                if (adb == "connected" && shizukuState == "ready") {
-                    checkStep("watchdog") { ensureWatchdog(); "ok" }
                 }
                 lastCheck = Check(System.currentTimeMillis(), accessibility, adb, shizukuState)
                 Log.i(TAG, "Recovery check accessibility=$accessibility adb=$adb shizuku=$shizukuState")
@@ -261,7 +277,7 @@ internal class McpMaintenance(
 
     // Invoked under recoveryCheck, which serializes the attempt history with other checks.
     private fun healAdbWifi(): Boolean {
-        if (adbWifiHealStopped || !app.canWriteSecureSettings() || !ShizukuHealGate.tryClaimHeal()) return false
+        if (automaticHealingStopped || !app.canWriteSecureSettings() || !ShizukuHealGate.tryClaimHeal()) return false
         try {
             val now = SystemClock.elapsedRealtime()
             if (!AdbWifiHealPlan.shouldEnable(
@@ -270,14 +286,14 @@ internal class McpMaintenance(
                     connected = channel.isConnected(),
                     canWrite = app.canWriteSecureSettings(),
                     safeToHeal = activeRuns() == 0 && !vdBusy() &&
-                        !SelfRestartLatch.isEngaged(now) && McpSettingsStore(app).isEnabled() && !adbWifiHealStopped,
+                        !SelfRestartLatch.isEngaged(now) && McpSettingsStore(app).isEnabled() && !automaticHealingStopped,
                     attemptsInLastHour = attemptsInLastHour(adbWifiAttempts, now),
                     msSinceLastAttempt = adbWifiAttempts.lastOrNull()?.let { now - it },
                 )) return false
             if (adbWifiAttempts.size == AdbWifiHealPlan.MAX_ATTEMPTS_PER_HOUR) adbWifiAttempts.removeFirst()
             adbWifiAttempts.addLast(now)
             recordHeal("adb_wifi_enable_attempt")
-            if (adbWifiHealStopped) return false
+            if (automaticHealingStopped) return false
             try {
                 deviceOps.enableWirelessDebugging()
             } catch (e: Exception) {
@@ -315,6 +331,7 @@ internal class McpMaintenance(
             channelPaired = channel.paired,
             attemptsInLastHour = attemptsInLastHour(shizukuAttempts, now),
             msSinceLastAttempt = shizukuAttempts.lastOrNull()?.let { now - it },
+            stopped = automaticHealingStopped,
         )
         if (plan == ShizukuHealPlan.NO_OP) return
 
@@ -324,9 +341,10 @@ internal class McpMaintenance(
                 recordHeal("shizuku_adb_unavailable")
                 return
             }
+            checkStep("watchdog") { ensureWatchdog(); "ok" }
         }
 
-        if (vdBusy() || pingShizukuBinder()) return
+        if (automaticHealingStopped || vdBusy() || pingShizukuBinder()) return
         // The check mutex guards the history. Only the most recent four claims can affect the gate.
         if (shizukuAttempts.size == ShizukuHealPlan.MAX_ATTEMPTS_PER_HOUR) shizukuAttempts.removeFirst()
         shizukuAttempts.addLast(SystemClock.elapsedRealtime())
@@ -353,7 +371,7 @@ internal class McpMaintenance(
         val available = routeProbe as? ShizukuRouteProbe.Available
         when (disposition) {
             ShizukuHealDisposition.START_SERVER ->
-                Log.i(TAG, "Shizuku heal disposition: start_server route=${available?.route?.code}")
+                Log.i(TAG, "Shizuku heal disposition: start_server route=extracted_libs")
             ShizukuHealDisposition.ALIVE_BUT_UNREACHABLE -> {
                 (identity as? ShizukuServerIdentity.Present)?.let { onAliveButUnreachable(it) }
                 return
@@ -371,7 +389,6 @@ internal class McpMaintenance(
             recordHeal("shizuku_probe_unknown")
             return
         }
-        val route = available.route
         val terminalKey = healPrefs.getString(PREF_TERMINAL_INSTALL_KEY, null)
         if (ShizukuHealPlan.startBlockedByTerminal(terminalKey, available.installKey)) {
             // No start happened: give the attempt back and space re-probes separately.
@@ -381,12 +398,13 @@ internal class McpMaintenance(
             return
         }
         lastTerminalCheckMs = null
+        if (automaticHealingStopped || pingShizukuBinder()) return
         val result = channel.execGuarded(
-            ShizukuHealPlan.buildHealCommand(route),
+            ShizukuHealPlan.buildHealCommand(healAuthority),
             START_TIMEOUT_MS,
         ) {
             val sample = lastShizukuPing
-            ShizukuHealPlan.shouldDispatch(
+            !automaticHealingStopped && ShizukuHealPlan.shouldDispatch(
                 cachedBinderAlive = sample?.alive ?: true,
                 pingAgeMs = sample?.let { SystemClock.elapsedRealtime() - it.atMs } ?: Long.MAX_VALUE,
                 maxPingAgeMs = ShizukuHealPlan.MAX_PING_AGE_MS,
@@ -397,7 +415,7 @@ internal class McpMaintenance(
             recordHeal("shizuku_dispatch_aborted")
             return
         }
-        when (val outcome = ShizukuHealPlan.parseStartOutcome(result.stdout)) {
+        val started = when (val outcome = ShizukuHealPlan.parseStartOutcome(result.stdout)) {
             ShizukuStartOutcome.IdentityAborted -> {
                 recordHeal("shizuku_probe_aborted")
                 return
@@ -411,22 +429,28 @@ internal class McpMaintenance(
                 recordHeal("shizuku_start_terminal_link_error")
                 return
             }
-            is ShizukuStartOutcome.Died -> {
-                recordHeal(if (outcome.starterFatal) "shizuku_start_failed_starter_fatal" else "shizuku_start_died")
+            ShizukuStartOutcome.StartDenied -> {
+                recordHeal("shizuku_start_denied")
+                return
+            }
+            ShizukuStartOutcome.Died -> {
+                recordHeal("shizuku_start_died")
                 return
             }
             ShizukuStartOutcome.Unparsed -> {
                 recordHeal("shizuku_start_failed_${result.exitCode}")
                 return
             }
-            is ShizukuStartOutcome.Started -> recordHeal("shizuku_started_${route.code}")
+            is ShizukuStartOutcome.Started -> outcome
         }
+        val serverEvidence = "server_pid=${started.pid}"
+        recordHeal("shizuku_started_extracted_libs", serverEvidence)
         if (terminalKey != null) healPrefs.edit().remove(PREF_TERMINAL_INSTALL_KEY).apply()
 
         if (!awaitShizukuBinder(STARTUP_POLL_TIMEOUT_MS, pollMs = 250L)) {
             // The server only hands its binder to apps started after it, so a running ClosePaw
             // usually needs the restart sequence to receive it (R14 drill C).
-            recordHeal("shizuku_started_binder_not_delivered")
+            recordHeal("shizuku_started_binder_not_delivered", serverEvidence)
             trySelfRestart()
             return
         }
@@ -434,7 +458,7 @@ internal class McpMaintenance(
             recordHeal("shizuku_permission_missing")
             return
         }
-        recordHeal("shizuku_recovered")
+        recordHeal("shizuku_recovered", serverEvidence)
         unreachableIdentity = null
         shizukuAttempts.clear()
     }
@@ -445,7 +469,7 @@ internal class McpMaintenance(
      * up is never raced.
      */
     private suspend fun onAliveButUnreachable(identity: ShizukuServerIdentity.Present) {
-        recordHeal("shizuku_alive_but_unreachable")
+        recordHeal("shizuku_alive_but_unreachable", "server_pid=${identity.pid}")
         val previous = unreachableIdentity
         unreachableIdentity = identity
         if (previous == identity) trySelfRestart()
@@ -456,6 +480,7 @@ internal class McpMaintenance(
         // Same monitor as requestExternalSelfRestart: the shared history is read, judged and
         // written atomically, so H-3 and the layer-2 watchdog never both claim a restart.
         val claimed = synchronized(this) {
+            if (automaticHealingStopped) return@synchronized false
             val now = System.currentTimeMillis()
             val history = SelfRestartPlan.parseHistory(healPrefs.getString(PREF_SELF_RESTART_HISTORY, null))
             val decision = SelfRestartPlan.decide(
@@ -491,7 +516,7 @@ internal class McpMaintenance(
                     aliases = listOf(AccessibilityServiceSetting.AGENT_SHORT),
                 ),
                 SELF_RESTART_DISPATCH_TIMEOUT_MS,
-            ) { activeRuns() == 0 && !vdBusy() }
+            ) { !automaticHealingStopped && activeRuns() == 0 && !vdBusy() }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -725,7 +750,7 @@ internal class McpMaintenance(
         private const val RECOVERY_INTERVAL_MS = 5 * 60_000L
         private const val CONFIRM_DOWN_MS = 2_000L
         private const val IDENTITY_TIMEOUT_MS = 5_000L
-        private const val START_TIMEOUT_MS = 15_000L
+        private const val START_TIMEOUT_MS = 25_000L
         private const val STARTUP_POLL_TIMEOUT_MS = 10_000L
         private const val ROUTE_PROBE_TIMEOUT_MS = 10_000L
         private const val SELF_RESTART_DISPATCH_TIMEOUT_MS = 5_000L
@@ -736,7 +761,6 @@ internal class McpMaintenance(
         private const val PREF_TERMINAL_INSTALL_KEY = "terminalInstallKey"
         private const val PREF_SELF_RESTART_HISTORY = "selfRestartHistory"
         private const val PREF_SELF_RESTART_PENDING_AT = "selfRestartPendingAt"
-        private const val WATCHDOG_ENSURE_INTERVAL_MS = 10 * 60_000L
         private const val WATCHDOG_LAUNCH_TIMEOUT_MS = 10_000L
 
         /** The running instance, for the credential provider's layer-2 `selfRestart` call. */
