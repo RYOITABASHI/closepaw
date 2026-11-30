@@ -68,7 +68,7 @@ class RpcDispatcherTest {
         val running = async { stack.call(target) }
         // The production pump tracks every offered request's job so
         // cancel_request can stop it; the test does the same.
-        stack.executor.track(target.requestId, target.method, running.job)
+        stack.executor.track(target.requestId, target.method, running)
         entered.await()
 
         suspend fun query(method: String, id: String): kotlinx.serialization.json.JsonObject =
@@ -106,12 +106,12 @@ class RpcDispatcherTest {
         val first = stack.request("restart_local_adb")
         val second = stack.request("set_wireless_debugging", enabledParams(true))
         val running = async { stack.call(first) }
-        stack.executor.track(first.requestId, first.method, running.job)
+        stack.executor.track(first.requestId, first.method, running)
         reconnecting.await()
         // The second write waits on squad B's serialized write lane; it
         // has no ledger record yet, but its tracked job is cancellable.
         val queued = async(start = CoroutineStart.UNDISPATCHED) { stack.call(second) }
-        stack.executor.track(second.requestId, second.method, queued.job)
+        stack.executor.track(second.requestId, second.method, queued)
 
         suspend fun cancelOutcome(target: RpcRequest): String? =
             (stack.call(stack.request("cancel_request", buildJsonObject {

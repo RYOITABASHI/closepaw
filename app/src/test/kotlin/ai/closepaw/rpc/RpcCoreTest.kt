@@ -111,7 +111,7 @@ class RpcCoreTest {
             val results = deliveries.map { it.get(5, java.util.concurrent.TimeUnit.SECONDS) }
             assertEquals(1, results.count { it is LedgerAdmission.New })
             assertEquals(1, results.count { it is LedgerAdmission.Replay })
-            assertFalse(java.nio.file.Files.readString(file).contains(req.nonce))
+            assertFalse(file.readText().contains(req.nonce))
             val result = RpcResponse.failure(req.requestId, now, RpcErrorCode.PRECONDITION_FAILED)
             assertTrue(ledger.finish("device", req.requestId, result, EffectVerification.NOT_APPLIED, now))
             val restored = RpcLedger(FileRpcLedgerStore(file))
