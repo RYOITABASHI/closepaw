@@ -138,6 +138,7 @@ internal object McpServerController {
     @Synchronized
     fun sync(context: Context) {
         val app = context.applicationContext
+        runCatching { ai.closepaw.rpc.RpcResidency.sync(app) }
         val runStore = RunRecoveryStore.get(app)
         val store = McpSettingsStore(app)
         if (!store.isEnabled()) {

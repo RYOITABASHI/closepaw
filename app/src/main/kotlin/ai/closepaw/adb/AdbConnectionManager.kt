@@ -64,6 +64,15 @@ internal class AdbConnectionManager private constructor(
             AdbConnectionManager(k.encoded, c)
         }
 
+        /** Loads the existing identity without provisioning or modifying files. */
+        fun loadExisting(ctx: Context): AdbConnectionManager? = synchronized(lock) {
+            WirelessAdbProviders.ensure()
+            val dir = ctx.applicationContext.filesDir
+            load(File(dir, KEY_FILE), File(dir, CERT_FILE))?.let { (key, cert) ->
+                AdbConnectionManager(key.encoded, cert)
+            }
+        }
+
         private fun load(keyFile: File, certFile: File): Pair<PrivateKey, Certificate>? {
             if (!keyFile.isFile || !certFile.isFile) return null
             return runCatching {

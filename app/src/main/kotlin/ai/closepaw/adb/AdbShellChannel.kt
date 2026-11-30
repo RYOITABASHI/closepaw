@@ -13,6 +13,8 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -23,9 +25,19 @@ internal class AdbShellChannel(context: Context) {
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("closepaw-adb-channel", Context.MODE_PRIVATE)
     private val mutex = Mutex()
-    private val managerDelegate = lazy { AdbConnectionManager.create(app) }
-    private val manager by managerDelegate
+    // Owned by mutex.
+    private var manager: AdbConnectionManager? = null
     @Volatile private var activeConnection: AdbConnection? = null
+
+    enum class ConnectionActivity { IDLE, DISCOVERING, CONNECTING }
+
+    @Volatile var connectionActivity = ConnectionActivity.IDLE
+        private set
+    @Volatile var connectionGeneration = 0L
+        private set
+    @Volatile var lastConnectionError: String? = null
+        private set
+    @Volatile private var reconnectFence = 0L
 
     val paired: Boolean
         get() = File(app.filesDir, AdbConnectionManager.KEY_FILE).isFile &&
@@ -87,12 +99,53 @@ internal class AdbShellChannel(context: Context) {
         }
     }
 
+    internal suspend fun reconnectClient(beforeDisconnect: suspend () -> Unit): Boolean = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val reconnectManager = manager ?: AdbConnectionManager.loadExisting(app)?.also { manager = it }
+                ?: return@withLock false
+            if (!paired) return@withLock false
+            beforeDisconnect()
+            currentCoroutineContext().ensureActive()
+            reconnectFence++
+            activeConnection = null
+            connectionActivity = ConnectionActivity.CONNECTING
+            try {
+                runInterruptible { reconnectManager.disconnect() }
+                val ports = portStatus()
+                val known = listOfNotNull(ports.lastPort, ports.discoveredPort).distinct()
+                for (port in known) {
+                    if (connectLocked(port)) return@withLock true
+                }
+                val fresh = discoverPort()
+                if (fresh == null) {
+                    if (lastConnectionError == null) lastConnectionError = "LISTENER_UNOBSERVED"
+                    return@withLock false
+                }
+                recordDiscovery(fresh)
+                connectLocked(fresh)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                lastConnectionError = "RECONNECT_FAILED"
+                false
+            } finally {
+                connectionActivity = ConnectionActivity.IDLE
+                if (activeConnection == null) {
+                    withContext(NonCancellable) { runCatching { reconnectManager.disconnect() } }
+                }
+            }
+        }
+    }
+
     private suspend fun discoverPort(): Int? = try {
+        connectionActivity = ConnectionActivity.DISCOVERING
         discoverAdbPort(app)
     } catch (e: CancellationException) {
         throw e
     } catch (_: Exception) {
         null
+    } finally {
+        connectionActivity = ConnectionActivity.IDLE
     }
 
     private fun recordDiscovery(port: Int) {
@@ -106,35 +159,49 @@ internal class AdbShellChannel(context: Context) {
     private suspend fun connectLocked(port: Int): Boolean {
         if (isConnected() && lastPort == port) return true
         activeConnection = null
+        connectionActivity = ConnectionActivity.CONNECTING
         try {
             val connection = runInterruptible(Dispatchers.IO) {
-                manager.disconnect()
-                manager.setTimeout(5_000, TimeUnit.MILLISECONDS)
-                if (manager.connect(port)) manager.adbConnection else null
-            } ?: return false
+                val client = manager ?: AdbConnectionManager.create(app).also { manager = it }
+                client.disconnect()
+                client.setTimeout(5_000, TimeUnit.MILLISECONDS)
+                if (client.connect(port)) client.adbConnection else null
+            }
+            if (connection == null) {
+                lastConnectionError = "CONNECT_FAILED"
+                return false
+            }
             val nonce = UUID.randomUUID().toString()
             val probe = checkNotNull(runShell(connection, "echo $nonce && id -u", 5_000) {})
             // This checks shell behavior and UID. A full shell impostor can answer both probes
             // and is outside the scope of this check.
-            if (!isShellIdentityProbeValid(probe, nonce)) return false
+            if (!isShellIdentityProbeValid(probe, nonce)) {
+                lastConnectionError = "IDENTITY_UNVERIFIED"
+                return false
+            }
             runInterruptible(Dispatchers.IO) {
                 prefs.edit()
                     .putInt("lastPort", port)
                     .putLong("lastSuccessfulAt", System.currentTimeMillis())
                     .commit()
             }
+            lastConnectionError = null
+            connectionGeneration++
             activeConnection = connection
             return true
         } catch (e: CancellationException) {
+            lastConnectionError = "CONNECT_INTERRUPTED"
             throw e
         } catch (_: Exception) {
+            lastConnectionError = "CONNECT_FAILED"
             return false
         } finally {
-            if (activeConnection == null && managerDelegate.isInitialized()) {
+            if (activeConnection == null) {
                 withContext(NonCancellable + Dispatchers.IO) {
-                    runCatching { manager.disconnect() }
+                    runCatching { manager?.disconnect() }
                 }
             }
+            connectionActivity = ConnectionActivity.IDLE
         }
     }
 
@@ -181,9 +248,13 @@ internal class AdbShellChannel(context: Context) {
         timeoutMs: Long,
         guard: (() -> Boolean)? = null,
         write: (AdbStream) -> Unit,
-    ): ShellResult? = mutex.withLock {
-        val connection = activeConnection ?: throw IOException("ADB channel is disconnected")
-        runShell(connection, command, timeoutMs, guard, write)
+    ): ShellResult? {
+        val fence = reconnectFence
+        return mutex.withLock {
+            if (fence != reconnectFence) throw IOException("ADB client was reconnected")
+            val connection = activeConnection ?: throw IOException("ADB channel is disconnected")
+            runShell(connection, command, timeoutMs, guard, write)
+        }
     }
 
     private suspend fun runShell(

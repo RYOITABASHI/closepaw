@@ -11,7 +11,7 @@ import kotlin.coroutines.resume
 
 /** Resolves one candidate at a time so older Android versions can resolve multiple advertisements. */
 @Suppress("DEPRECATION")
-internal suspend fun discoverAdbPort(context: Context): Int? {
+internal suspend fun discoverAdbPort(context: Context, timeoutMs: Long = 5_000): Int? {
     val nsd = context.getSystemService(NsdManager::class.java) ?: return null
     val candidates = Channel<NsdServiceInfo>(Channel.BUFFERED)
     val listener = object : NsdManager.DiscoveryListener {
@@ -23,7 +23,7 @@ internal suspend fun discoverAdbPort(context: Context): Int? {
         override fun onServiceLost(info: NsdServiceInfo) = Unit
     }
     try {
-        return withTimeoutOrNull(5_000) {
+        return withTimeoutOrNull(timeoutMs) {
             nsd.discoverServices("_adb-tls-connect._tcp", NsdManager.PROTOCOL_DNS_SD, listener)
             for (candidate in candidates) {
                 val service = resolve(nsd, candidate) ?: continue

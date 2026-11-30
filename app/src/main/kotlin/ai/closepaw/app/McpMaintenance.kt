@@ -21,6 +21,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 import android.content.pm.PackageManager
@@ -63,7 +64,6 @@ internal class McpMaintenance(
         }
     }
     private val healPrefs by lazy { app.getSharedPreferences(HEAL_PREFS, Context.MODE_PRIVATE) }
-    private val recoveryCheck = Mutex()
     private val shizukuAttempts = ArrayDeque<Long>()
     private val adbWifiAttempts = ArrayDeque<Long>()
     private val deviceOps = McpDeviceOps(app) { Log.i(TAG, it) }
@@ -73,6 +73,8 @@ internal class McpMaintenance(
     fun stopAdbWifiHeal() {
         adbWifiHealStopped = true
     }
+
+    internal fun isAdbWifiHealStopped(): Boolean = adbWifiHealStopped
 
     private data class Check(val atMs: Long, val accessibility: String, val adb: String, val shizuku: String)
     private data class Heal(val atMs: Long, val detail: String)
@@ -510,6 +512,20 @@ internal class McpMaintenance(
         SelfRestartLatch.release()
     }
 
+    internal val rpcAdbChannel: AdbShellChannel get() = channel
+
+    internal fun rpcRecoverySafe(): Boolean? {
+        if (active !== this) return null
+        return activeRuns() == 0 && !vdBusy() &&
+            AgentService.instance?.isSessionBusy() != true &&
+            !SelfRestartLatch.isEngaged(SystemClock.elapsedRealtime())
+    }
+
+    internal fun rpcVirtualDisplayActive(): Boolean = isVirtualDisplaySessionActive()
+
+    internal suspend fun <T> withRpcRecoveryWrite(block: suspend () -> T): T =
+        recoveryCheck.withLock { block() }
+
     private fun vdBusy(): Boolean = isVirtualDisplaySessionActive() || ShizukuHealGate.vdActivationInFlight
 
     private fun isVirtualDisplaySessionActive(): Boolean =
@@ -701,6 +717,8 @@ internal class McpMaintenance(
     }
 
     companion object {
+        // Keep maintenance and direct RPC recovery mutually exclusive across worker replacement.
+        private val recoveryCheck = Mutex()
         private const val TAG = "ClosePawMcpAudit"
         private const val READ_SERVICES = "settings get secure enabled_accessibility_services"
         private const val SETTINGS_TIMEOUT_MS = 5_000L
