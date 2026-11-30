@@ -41,7 +41,10 @@ internal data class RpcCertificateSlots(
 )
 
 class RpcSettingsStore(context: Context) {
-    private val prefs = context.applicationContext.createCredentialProtectedStorageContext()
+    // The API 36 SDK no longer exposes createCredentialProtectedStorageContext();
+    // the default context storage IS the credential-protected storage, and the
+    // user-unlock gates in RpcResidency / RpcConnectionManager enforce BFU behavior.
+    private val prefs = context.applicationContext
         .getSharedPreferences("closepaw_rpc", Context.MODE_PRIVATE)
 
     fun isEnabled() = prefs.getBoolean("enabled", false)
