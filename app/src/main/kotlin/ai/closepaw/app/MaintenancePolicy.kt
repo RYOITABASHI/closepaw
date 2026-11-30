@@ -70,7 +70,7 @@ internal sealed interface ShizukuStartOutcome {
     data object RouteGone : ShizukuStartOutcome
     /** The new server died with the deflated-library signature. Not retryable until the APK changes. */
     data class TerminalLinkError(val installKey: String?) : ShizukuStartOutcome
-    data object Died
+    data object Died : ShizukuStartOutcome
     data object StartDenied : ShizukuStartOutcome
     data object Unparsed : ShizukuStartOutcome
 }
