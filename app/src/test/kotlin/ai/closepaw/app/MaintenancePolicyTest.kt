@@ -1,6 +1,8 @@
 package ai.closepaw.app
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertThrows
 import org.junit.Test
 
@@ -17,6 +19,35 @@ class MaintenancePolicyTest {
         assertEquals(MaintenanceScanGate.SKIP, MaintenanceScanGate.decide(59_999, 0, false))
         assertEquals(MaintenanceScanGate.JOIN, MaintenanceScanGate.decide(60_000, 0, true))
         assertEquals(MaintenanceScanGate.CLAIM, MaintenanceScanGate.decide(60_000, 0, false))
+    }
+
+    @Test fun wirelessDebuggingHealRequiresKnownDisabledStateAndSafetyGates() {
+        fun allowed(
+            setting: String? = "0",
+            paired: Boolean = true,
+            connected: Boolean = false,
+            canWrite: Boolean = true,
+            safeToHeal: Boolean = true,
+        ) = AdbWifiHealPlan.shouldEnable(setting, paired, connected, canWrite, safeToHeal, 0, null)
+
+        assertTrue(allowed())
+        assertFalse(allowed(setting = null))
+        assertFalse(allowed(setting = "1"))
+        assertFalse(allowed(setting = "unexpected"))
+        assertFalse(allowed(paired = false))
+        assertFalse(allowed(connected = true))
+        assertFalse(allowed(canWrite = false))
+        assertFalse(allowed(safeToHeal = false))
+    }
+
+    @Test fun wirelessDebuggingHealHonorsAttemptIntervalAndHourlyBudget() {
+        fun allowed(attempts: Int, elapsed: Long?) =
+            AdbWifiHealPlan.shouldEnable("0", true, false, true, true, attempts, elapsed)
+
+        assertTrue(allowed(0, null))
+        assertFalse(allowed(1, 299_999L))
+        assertTrue(allowed(3, 300_000L))
+        assertFalse(allowed(4, 300_000L))
     }
 
     @Test fun shizukuHealRequiresADeadBinderAndIdleDisplay() {

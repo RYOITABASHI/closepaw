@@ -14,16 +14,21 @@ internal class McpTypedOpError(val code: String, override val message: String) :
 
 internal enum class SecureSettingNamespace { SECURE, GLOBAL }
 
+internal const val ADB_WIFI_ENABLED = "adb_wifi_enabled"
+
 private val SECURE_SETTINGS = mapOf(
     "enabled_accessibility_services" to SecureSettingNamespace.SECURE,
     "accessibility_enabled" to SecureSettingNamespace.SECURE,
     "private_dns_mode" to SecureSettingNamespace.GLOBAL,
     "private_dns_specifier" to SecureSettingNamespace.GLOBAL,
+    ADB_WIFI_ENABLED to SecureSettingNamespace.GLOBAL,
 )
 
 internal val secureSettingKeys: List<String> = SECURE_SETTINGS.keys.toList()
 
 internal fun secureSettingNamespace(key: String?): SecureSettingNamespace? = SECURE_SETTINGS[key]
+
+internal val binarySettingKeys = setOf("accessibility_enabled", ADB_WIFI_ENABLED)
 
 internal fun secureSettingError(action: String?, key: String?, value: String?, canWrite: Boolean): String? =
     when {
@@ -32,7 +37,7 @@ internal fun secureSettingError(action: String?, key: String?, value: String?, c
         action == "get" && value == null -> null
         action != "put" -> "invalid_params"
         !canWrite -> "permission_not_granted"
-        value == null || (key == "accessibility_enabled" && value !in setOf("0", "1")) -> "invalid_params"
+        value == null || (key in binarySettingKeys && value !in setOf("0", "1")) -> "invalid_params"
         else -> null
     }
 

@@ -958,6 +958,7 @@ class AgentService : AccessibilityService() {
     }
 
     private fun requestStopAll() {
+        McpMaintenance.active?.stopAdbWifiHeal()
         val brains = McpServerController.brainSessions
         val observed = session
         if (observed?.externalDriver == true) brains?.stopSession(observed)

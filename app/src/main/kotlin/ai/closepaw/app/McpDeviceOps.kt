@@ -11,6 +11,7 @@ import ai.closepaw.mcp.McpTypedOpError
 import ai.closepaw.mcp.parseLogLines
 import ai.closepaw.mcp.pidofArgs
 import ai.closepaw.mcp.readLogsNotGrantedNote
+import ai.closepaw.mcp.ADB_WIFI_ENABLED
 import ai.closepaw.mcp.secureSettingError
 import ai.closepaw.mcp.SecureSettingNamespace
 import ai.closepaw.mcp.secureSettingNamespace
@@ -56,6 +57,14 @@ internal class McpDeviceOps(private val app: Context, private val audit: (String
             getUiTree()
         }
         else -> error("Unknown typed operation")
+    }
+
+    internal fun enableWirelessDebugging() {
+        secureSetting(buildJsonObject {
+            put("action", "put")
+            put("key", ADB_WIFI_ENABLED)
+            put("value", "1")
+        })
     }
 
     private fun secureSetting(args: JsonObject): JsonObject {
