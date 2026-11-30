@@ -36,7 +36,7 @@ class McpTypedOpsTest {
         }
         val secure = tools.getValue("secure_setting").jsonObject.getValue("inputSchema").jsonObject
         val key = secure.getValue("properties").jsonObject.getValue("key").jsonObject
-        assertEquals(listOf("enabled_accessibility_services", "accessibility_enabled", "private_dns_mode", "private_dns_specifier"),
+        assertEquals(listOf("enabled_accessibility_services", "accessibility_enabled", "private_dns_mode", "private_dns_specifier", "adb_wifi_enabled"),
             key.getValue("enum").jsonArray.map { it.jsonPrimitive.content })
         val variants = secure.getValue("anyOf").jsonArray.map { it.jsonObject }.groupBy { variant ->
             variant.getValue("properties").jsonObject.getValue("action").jsonObject
@@ -48,7 +48,7 @@ class McpTypedOpsTest {
         for (put in puts) assertEquals(setOf("action", "key", "value"), required(put))
         val putProperties = puts.map { it.getValue("properties").jsonObject }
         val accessibilityPut = putProperties.single { "value" in it }
-        assertEquals(listOf(JsonPrimitive("accessibility_enabled")),
+        assertEquals(listOf(JsonPrimitive("accessibility_enabled"), JsonPrimitive("adb_wifi_enabled")),
             accessibilityPut.getValue("key").jsonObject.getValue("enum").jsonArray.toList())
         assertEquals(listOf(JsonPrimitive("0"), JsonPrimitive("1")),
             accessibilityPut.getValue("value").jsonObject.getValue("enum").jsonArray.toList())

@@ -554,14 +554,14 @@ class McpHandler(
                             put("type", "string")
                             putJsonArray("enum") { secureSettingKeys.forEach { add(JsonPrimitive(it)) } }
                         }
-                        put("value", stringProp("Value for put. accessibility_enabled accepts 0 or 1."))
+                        put("value", stringProp("Value for put. accessibility_enabled and adb_wifi_enabled accept 0 or 1."))
                     }
                     putJsonArray("required") {
                         add(JsonPrimitive("action"))
                         add(JsonPrimitive("key"))
                     }
                     putJsonArray("anyOf") {
-                        for (accessibility in listOf(false, true)) {
+                        for (binary in listOf(false, true)) {
                             add(buildJsonObject {
                                 putJsonObject("properties") {
                                     putJsonObject("action") {
@@ -570,11 +570,11 @@ class McpHandler(
                                     putJsonObject("key") {
                                         putJsonArray("enum") {
                                             secureSettingKeys.filter {
-                                                (it == "accessibility_enabled") == accessibility
+                                                (it in binarySettingKeys) == binary
                                             }.forEach { add(JsonPrimitive(it)) }
                                         }
                                     }
-                                    if (accessibility) {
+                                    if (binary) {
                                         putJsonObject("value") {
                                             putJsonArray("enum") {
                                                 add(JsonPrimitive("0"))

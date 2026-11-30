@@ -27,6 +27,24 @@ internal enum class MaintenanceScanGate {
     }
 }
 
+internal object AdbWifiHealPlan {
+    const val MIN_ATTEMPT_INTERVAL_MS = 5 * 60_000L
+    const val MAX_ATTEMPTS_PER_HOUR = 4
+
+    fun shouldEnable(
+        setting: String?,
+        paired: Boolean,
+        connected: Boolean,
+        canWrite: Boolean,
+        safeToHeal: Boolean,
+        attemptsInLastHour: Int,
+        msSinceLastAttempt: Long?,
+    ): Boolean =
+        setting == "0" && paired && !connected && canWrite && safeToHeal &&
+            attemptsInLastHour < MAX_ATTEMPTS_PER_HOUR &&
+            (msSinceLastAttempt == null || msSinceLastAttempt >= MIN_ATTEMPT_INTERVAL_MS)
+}
+
 internal sealed interface ShizukuServerIdentity {
     data object Absent : ShizukuServerIdentity
     data class Present(val pid: Int, val startTicks: Long) : ShizukuServerIdentity

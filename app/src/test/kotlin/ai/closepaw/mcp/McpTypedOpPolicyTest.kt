@@ -32,6 +32,20 @@ class McpTypedOpPolicyTest {
     }
 
     @Test
+    fun wirelessDebuggingIsAllowlistedWithBinaryWrites() {
+        val key = "adb_wifi_enabled"
+        assertTrue(key in secureSettingKeys)
+        assertEquals(SecureSettingNamespace.GLOBAL, secureSettingNamespace(key))
+        assertNull(secureSettingError("get", key, null, canWrite = false))
+        for (value in listOf("0", "1")) {
+            assertNull(secureSettingError("put", key, value, canWrite = true))
+        }
+        assertEquals("invalid_params", secureSettingError("put", key, "2", canWrite = true))
+        assertEquals("permission_not_granted", secureSettingError("put", key, "1", canWrite = false))
+        assertEquals("key_not_allowed", secureSettingError("put", "adb_enabled", "1", canWrite = true))
+    }
+
+    @Test
     fun logLineCapKeepsNewestLinesOfMultilineOutput() {
         val bytes = "record header\nfirst continuation\nsecond continuation\nnewest\n".encodeToByteArray()
         val text = boundedLogText(bytes, limit = 40, maxLines = 2)

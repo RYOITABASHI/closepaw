@@ -1,6 +1,8 @@
 package ai.closepaw.app
 
 import ai.closepaw.adb.AdbShellChannel
+import ai.closepaw.mcp.ADB_WIFI_ENABLED
+import ai.closepaw.mcp.McpSettingsStore
 import ai.closepaw.platform.virtualdisplay.ShizukuClient
 import ai.closepaw.platform.virtualdisplay.ShizukuHealGate
 import ai.closepaw.platform.virtualdisplay.VirtualDisplayPlatform
@@ -63,6 +65,14 @@ internal class McpMaintenance(
     private val healPrefs by lazy { app.getSharedPreferences(HEAL_PREFS, Context.MODE_PRIVATE) }
     private val recoveryCheck = Mutex()
     private val shizukuAttempts = ArrayDeque<Long>()
+    private val adbWifiAttempts = ArrayDeque<Long>()
+    private val deviceOps = McpDeviceOps(app) { Log.i(TAG, it) }
+    @Volatile private var adbWifiHealStopped = false
+
+    // STOP-ALL disarms automatic wireless debugging recovery for this maintenance lifetime.
+    fun stopAdbWifiHeal() {
+        adbWifiHealStopped = true
+    }
 
     private data class Check(val atMs: Long, val accessibility: String, val adb: String, val shizuku: String)
     private data class Heal(val atMs: Long, val detail: String)
@@ -105,6 +115,7 @@ internal class McpMaintenance(
     }
 
     fun stop() {
+        stopAdbWifiHeal()
         if (active === this) active = null
         try {
             shizuku.removeBinderDeadListener(shizukuBinderDeadListener)
@@ -209,11 +220,12 @@ internal class McpMaintenance(
                         channel.isConnected() -> "connected"
                         !channel.paired -> "unpaired"
                         else -> {
+                            val enabling = healAdbWifi()
                             ensureRecentScan()
                             if (channel.connectKnownPorts()) {
                                 recordHeal("adb_reconnected")
                                 "connected"
-                            } else "unavailable"
+                            } else if (enabling) "wireless_debugging_enabling" else "unavailable"
                         }
                     }
                 }
@@ -243,6 +255,39 @@ internal class McpMaintenance(
     } catch (e: Exception) {
         Log.w(TAG, "Recovery check failed: $name", e)
         "error:${e.javaClass.simpleName}"
+    }
+
+    // Invoked under recoveryCheck, which serializes the attempt history with other checks.
+    private fun healAdbWifi(): Boolean {
+        if (adbWifiHealStopped || !app.canWriteSecureSettings() || !ShizukuHealGate.tryClaimHeal()) return false
+        try {
+            val now = SystemClock.elapsedRealtime()
+            if (!AdbWifiHealPlan.shouldEnable(
+                    setting = Settings.Global.getString(app.contentResolver, ADB_WIFI_ENABLED),
+                    paired = channel.paired,
+                    connected = channel.isConnected(),
+                    canWrite = app.canWriteSecureSettings(),
+                    safeToHeal = activeRuns() == 0 && !vdBusy() &&
+                        !SelfRestartLatch.isEngaged(now) && McpSettingsStore(app).isEnabled() && !adbWifiHealStopped,
+                    attemptsInLastHour = attemptsInLastHour(adbWifiAttempts, now),
+                    msSinceLastAttempt = adbWifiAttempts.lastOrNull()?.let { now - it },
+                )) return false
+            if (adbWifiAttempts.size == AdbWifiHealPlan.MAX_ATTEMPTS_PER_HOUR) adbWifiAttempts.removeFirst()
+            adbWifiAttempts.addLast(now)
+            recordHeal("adb_wifi_enable_attempt")
+            if (adbWifiHealStopped) return false
+            try {
+                deviceOps.enableWirelessDebugging()
+            } catch (e: Exception) {
+                recordHeal("adb_wifi_enable_failed")
+                Log.w(TAG, "Wireless debugging recovery failed: ${e.javaClass.simpleName}")
+                return false
+            }
+            recordHeal("adb_wifi_enable_written")
+            return true
+        } finally {
+            ShizukuHealGate.releaseHeal()
+        }
     }
 
     private suspend fun healShizuku() {
