@@ -63,6 +63,18 @@ class McpCredentialProvider : ContentProvider() {
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         val uid = Binder.getCallingUid()
         if (!McpCredentialPolicy.isTrustedCaller(uid)) denied(uid)
+        if (method == HealWatchdogPlan.START_METHOD) {
+            // The shell can reach this local provider without adbd. A cold process has no
+            // maintenance lifetime to stop, but H-1 must still have a live maintenance owner.
+            val decision = when (arg) {
+                null, HealWatchdogPlan.REQUIRE_ACTIVE -> HealWatchdogPlan.startDecision(
+                    McpMaintenance.active?.automaticHealingStopped,
+                    requireActive = arg == HealWatchdogPlan.REQUIRE_ACTIVE,
+                )
+                else -> "invalid_argument"
+            }
+            return Bundle().apply { putString(HealWatchdogPlan.DECISION_KEY, decision) }
+        }
         if (method != HealWatchdogPlan.METHOD) return null
         val identity = Binder.clearCallingIdentity()
         val decision = try {

@@ -162,27 +162,19 @@ class MaintenancePolicyTest {
     @Test fun shizukuStartRouteParsing() {
         val cp = "/data/app/~~Hq6f==/moe.shizuku.privileged.api-y4p0==" // codePath shape incl. '~' and '='
         assertEquals(
-            ShizukuRouteProbe.Available(ShizukuStartRoute.EXTRACTED_LIBS, cp),
+            ShizukuRouteProbe.Available(cp),
             ShizukuHealPlan.parseStartRoute("EXTRACTED $cp\n"),
         )
-        assertEquals(
-            ShizukuRouteProbe.Available(ShizukuStartRoute.START_SCRIPT, cp),
-            ShizukuHealPlan.parseStartRoute("SCRIPT $cp\n"),
-        )
-        assertEquals(
-            ShizukuRouteProbe.Available(ShizukuStartRoute.START_SCRIPT, null),
-            ShizukuHealPlan.parseStartRoute("SCRIPT \n"),
-        )
         assertEquals(ShizukuRouteProbe.Missing, ShizukuHealPlan.parseStartRoute("MISSING\n"))
-        for (invalid in listOf("", "garbage", "PRESENT", "EXTRACTED", "EXTRACTED /sdcard/x", "EXTRACTED $cp\nSCRIPT $cp")) {
+        for (invalid in listOf("", "garbage", "PRESENT", "SCRIPT $cp", "EXTRACTED", "EXTRACTED /sdcard/x", "EXTRACTED $cp\nSCRIPT $cp")) {
             assertEquals(invalid, null, ShizukuHealPlan.parseStartRoute(invalid))
         }
     }
 
-    @Test fun shizukuStartRouteProbePrefersExtractedLibrariesOverTheStarter() {
+    @Test fun shizukuStartRouteProbeRequiresExtractedLibraries() {
         val probe = ShizukuHealPlan.START_ROUTE_PROBE_COMMAND
         assertEquals(true, probe.contains(ShizukuHealPlan.RESOLVE_INSTALL_FRAGMENT))
-        assertEquals(true, probe.indexOf("EXTRACTED") < probe.indexOf(SHIZUKU_START_SCRIPT_PATH))
+        assertEquals(false, probe.contains("start.sh"))
         assertEquals(true, ShizukuHealPlan.RESOLVE_INSTALL_FRAGMENT.contains("libshizuku.so"))
         assertEquals(true, ShizukuHealPlan.RESOLVE_INSTALL_FRAGMENT.contains("dumpsys package $SHIZUKU_PACKAGE"))
     }
@@ -196,49 +188,38 @@ class MaintenancePolicyTest {
     }
 
     @Test fun shizukuHealCommandRevalidatesIdentityOnDevice() {
-        for (route in ShizukuStartRoute.values()) {
-            val command = ShizukuHealPlan.buildHealCommand(route)
-            assertEquals(true, command.contains(ShizukuHealPlan.IDENTITY_PROBE_COMMAND))
-            assertEquals(true, command.contains("ABSENT) ;; *) echo ${ShizukuHealPlan.HEAL_ABORT_MARKER}; exit 0;;"))
-            // Identity is re-checked before anything is started.
-            assertEquals(true, command.indexOf(ShizukuHealPlan.HEAL_ABORT_MARKER) < command.indexOf("sleep 3"))
-            assertEquals(false, command.contains("kill"))
-            // Success is a live pid, failure is classified from the crash buffer, never from an exit code.
-            assertEquals(true, command.contains("pidof shizuku_server"))
-            assertEquals(true, command.contains("logcat -b crash -d -T"))
-            // "&;" is a POSIX sh syntax error; background starts must be grouped.
-            assertEquals(false, Regex("&\\s*;").containsMatchIn(command))
-        }
+        val command = ShizukuHealPlan.buildHealCommand("ai.closepaw.mcpcredential")
+        assertEquals(true, command.contains(ShizukuHealPlan.IDENTITY_PROBE_COMMAND))
+        assertEquals(true, command.contains("ABSENT) ;; *) echo ${ShizukuHealPlan.HEAL_ABORT_MARKER}; exit 0;;"))
+        // Identity is re-checked before anything is started.
+        assertEquals(true, command.indexOf(ShizukuHealPlan.HEAL_ABORT_MARKER) < command.indexOf("sleep 3"))
+        assertEquals(false, command.contains("kill"))
+        // Success is a live pid, failure is classified from the crash buffer, never from an exit code.
+        assertEquals(true, command.contains("pidof shizuku_server"))
+        assertEquals(true, command.contains("logcat -b crash -d -T"))
+        // "&;" is a POSIX sh syntax error; background starts must be grouped.
+        assertEquals(false, Regex("&\\s*;").containsMatchIn(command))
         assertEquals(true, ShizukuHealPlan.IDENTITY_PROBE_COMMAND.contains("pidof shizuku_server"))
         assertEquals(true, ShizukuHealPlan.IDENTITY_PROBE_COMMAND.contains("/proc/"))
     }
 
     @Test fun healStartsOnlyUnderTheSharedStartLockAndRechecksInside() {
-        for (route in ShizukuStartRoute.values()) {
-            val command = ShizukuHealPlan.buildHealCommand(route)
-            assertEquals(true, command.startsWith("{ ${ShizukuHealPlan.ACQUIRE_START_LOCK}; [ \"\$lk\" = 1 ] || { echo ${ShizukuHealPlan.HEAL_ABORT_MARKER}; exit 0; };"))
-            assertEquals(true, command.endsWith("} 8>>${ShizukuHealPlan.START_LOCK_FILE}"))
-            // The identity re-check happens after the lock is taken.
-            assertEquals(true, command.indexOf("flock -n 8") < command.indexOf(ShizukuHealPlan.IDENTITY_PROBE_COMMAND))
-            assertEquals(true, command.contains("8>&- 9>&-"))
-        }
+        val command = ShizukuHealPlan.buildHealCommand("ai.closepaw.mcpcredential")
+        assertEquals(true, command.startsWith("{ ${ShizukuHealPlan.ACQUIRE_START_LOCK}; [ \"\$lk\" = 1 ] || { echo ${ShizukuHealPlan.HEAL_ABORT_MARKER}; exit 0; };"))
+        assertEquals(true, command.endsWith("} 8>>${ShizukuHealPlan.START_LOCK_FILE}"))
+        // The identity re-check happens after the lock is taken.
+        assertEquals(true, command.indexOf("flock -n 8") < command.indexOf(ShizukuHealPlan.IDENTITY_PROBE_COMMAND))
+        assertEquals(true, command.contains("8>&- 9>&-"))
     }
 
     @Test fun extractedRouteStartsADetachedServerFromTheExtractedLibraries() {
-        val command = ShizukuHealPlan.buildHealCommand(ShizukuStartRoute.EXTRACTED_LIBS)
-        assertEquals(true, command.contains("{ setsid /system/bin/app_process"))
+        val command = ShizukuHealPlan.buildHealCommand("ai.closepaw.mcpcredential")
+        assertEquals(true, command.contains("CLASSPATH=\"\$cp/base.apk\" setsid /system/bin/app_process"))
         assertEquals(true, command.contains("-Djava.class.path=\"\$cp/base.apk\""))
         assertEquals(true, command.contains("-Dshizuku.library.path=\"\$lib\""))
         assertEquals(true, command.contains("--nice-name=shizuku_server rikka.shizuku.server.ShizukuService"))
         assertEquals(false, command.contains("base.apk!/"))
-        assertEquals(false, command.contains(SHIZUKU_START_SCRIPT_PATH))
-    }
-
-    @Test fun scriptRouteScansStarterOutputInsteadOfTrustingItsExitCode() {
-        val command = ShizukuHealPlan.buildHealCommand(ShizukuStartRoute.START_SCRIPT)
-        assertEquals(true, command.contains("sh $SHIZUKU_START_SCRIPT_PATH"))
-        assertEquals(true, command.contains("grep -q '^fatal:' && echo ${ShizukuHealPlan.STARTER_FATAL_MARKER}"))
-        assertEquals(false, command.contains("app_process"))
+        assertEquals(false, command.contains("start.sh"))
     }
 
     @Test fun startOutcomesAreParsedFromMarkers() {
@@ -250,11 +231,8 @@ class MaintenancePolicyTest {
         assertEquals(ShizukuStartOutcome.RouteGone, ShizukuHealPlan.parseStartOutcome("HEAL_ROUTE_GONE\n"))
         assertEquals(ShizukuStartOutcome.TerminalLinkError(cp), ShizukuHealPlan.parseStartOutcome("HEAL_TERMINAL_LINK $cp\n"))
         assertEquals(ShizukuStartOutcome.TerminalLinkError(null), ShizukuHealPlan.parseStartOutcome("HEAL_TERMINAL_LINK \n"))
-        assertEquals(ShizukuStartOutcome.Died(false), ShizukuHealPlan.parseStartOutcome("HEAL_DIED\n"))
-        assertEquals(
-            ShizukuStartOutcome.Died(true),
-            ShizukuHealPlan.parseStartOutcome("HEAL_STARTER_FATAL\nHEAL_DIED\n"),
-        )
+        assertEquals(ShizukuStartOutcome.Died, ShizukuHealPlan.parseStartOutcome("HEAL_DIED\n"))
+        assertEquals(ShizukuStartOutcome.StartDenied, ShizukuHealPlan.parseStartOutcome("HEAL_START_DENIED\n"))
         assertEquals(ShizukuStartOutcome.Unparsed, ShizukuHealPlan.parseStartOutcome(""))
         assertEquals(ShizukuStartOutcome.Unparsed, ShizukuHealPlan.parseStartOutcome("info: start.sh begin\n"))
     }
@@ -267,7 +245,7 @@ class MaintenancePolicyTest {
         assertEquals(true, signature.containsMatchIn("java.lang.UnsatisfiedLinkError: couldn't find libshizuku.so"))
         assertEquals(false, signature.containsMatchIn("java.lang.UnsatisfiedLinkError: dlopen failed: libfoo.so not found"))
         assertEquals(false, signature.containsMatchIn("moe.shizuku.privileged.api crashed: NullPointerException"))
-        val command = ShizukuHealPlan.buildHealCommand(ShizukuStartRoute.EXTRACTED_LIBS)
+        val command = ShizukuHealPlan.buildHealCommand("ai.closepaw.mcpcredential")
         assertEquals(true, command.contains("grep -qE '${ShizukuHealPlan.TERMINAL_LINK_SIGNATURE}'"))
     }
 
@@ -345,6 +323,22 @@ class MaintenancePolicyTest {
         }
     }
 
+    @Test fun stopAllBlocksBothHealthPlanAndShellAuthorization() {
+        assertEquals(ShizukuHealPlan.NO_OP, ShizukuHealPlan.decide(false, false, true, 0, null, stopped = true))
+        assertEquals("stopped", HealWatchdogPlan.startDecision(true, requireActive = false))
+        assertEquals("go", HealWatchdogPlan.startDecision(null, requireActive = false))
+        assertEquals("maintenance_inactive", HealWatchdogPlan.startDecision(null, requireActive = true))
+        assertEquals("go", HealWatchdogPlan.startDecision(false, requireActive = true))
+    }
+
+    @Test fun watchdogEnsureIsDueOnConnectionAndThenRateLimited() {
+        assertEquals(false, HealWatchdogPlan.ensureDue(false, true, 0, null))
+        assertEquals(true, HealWatchdogPlan.ensureDue(true, true, 1, 0))
+        assertEquals(true, HealWatchdogPlan.ensureDue(true, false, 0, null))
+        assertEquals(false, HealWatchdogPlan.ensureDue(true, false, 599_999, 0))
+        assertEquals(true, HealWatchdogPlan.ensureDue(true, false, 600_000, 0))
+    }
+
     @Test fun shizukuHealRespectsAttemptLimits() {
         assertEquals(ShizukuHealPlan.NO_OP, ShizukuHealPlan.decide(false, false, true, 1, 299_000))
         assertEquals(ShizukuHealPlan.NO_OP, ShizukuHealPlan.decide(false, false, true, 4, 300_000))
@@ -386,15 +380,15 @@ class MaintenancePolicyTest {
         assertEquals(true, script.contains("{ ${ShizukuHealPlan.ACQUIRE_START_LOCK}; if [ \"\$lk\" = 1 ]; then"))
         assertEquals(true, script.contains("} 8>>${ShizukuHealPlan.START_LOCK_FILE};"))
         assertEquals(true, script.contains("8>&- 9>&- & }"))
-        assertEquals(true, script.contains("if pidof shizuku_server >/dev/null 2>&1; then absent=0;"))
-        assertEquals(true, script.contains("[ \"\$absent\" -ge ${HealWatchdogPlan.ABSENT_GRACE_S} ]"))
+        assertEquals(true, script.contains("if pidof shizuku_server >/dev/null 2>&1; then absent_since=;"))
+        assertEquals(true, script.contains("[ \"\$((now-absent_since))\" -ge ${HealWatchdogPlan.ABSENT_GRACE_S} ]"))
         assertEquals(true, script.contains(ShizukuHealPlan.RESOLVE_INSTALL_FRAGMENT))
         // Re-checks just before starting so a server ClosePaw started meanwhile is left alone.
-        assertEquals(true, script.contains("if [ -n \"\$lib\" ] && ! pidof shizuku_server >/dev/null 2>&1; then"))
-        assertEquals(true, script.contains("{ setsid /system/bin/app_process"))
+        assertEquals(true, script.contains("if [ -n \"\$lib\" ] && [ \"\$current\" = ABSENT ]; then"))
+        assertEquals(true, script.contains(ShizukuHealPlan.EXTRACTED_START_COMMAND))
         assertEquals(true, script.contains("content call --uri content://ai.closepaw.mcpcredential --method selfRestart"))
         // The restart sequence runs only in the decision=go branch.
-        val goBranch = script.substringAfter("*decision=go*)").substringBefore(";;")
+        val goBranch = script.substringAfter("'Result: Bundle[{decision=go}]')").substringBefore(";;")
         assertEquals(true, goBranch.contains("am force-stop ai.closepaw"))
         assertEquals(1, Regex("am force-stop").findAll(script).count())
         assertThrows(IllegalArgumentException::class.java) { HealWatchdogPlan.script(restart, "x; reboot") }
@@ -418,9 +412,27 @@ class MaintenancePolicyTest {
 
     @Test fun watchdogLaunchIsSingleInstanceAndDetached() {
         val cmd = HealWatchdogPlan.launchCommand("sleep 1")
-        assertEquals(true, cmd.contains("grep -q ${HealWatchdogPlan.NAME} /proc/\$p/cmdline"))
-        assertEquals(true, cmd.contains("then echo ${HealWatchdogPlan.RUNNING_MARKER};"))
-        assertEquals(true, cmd.contains("( nohup setsid sh -c 'sleep 1' ${HealWatchdogPlan.NAME} </dev/null >/dev/null 2>&1 & ) ; sleep 1; echo ${HealWatchdogPlan.STARTED_MARKER}"))
+        assertEquals(true, cmd.contains("if matches ${HealWatchdogPlan.NAME}; then echo"))
+        assertEquals(true, cmd.contains("if matches closepaw-heal-watchdog-v1; then kill -TERM"))
+        assertEquals(true, cmd.contains("( nohup setsid sh -c 'sleep 1' ${HealWatchdogPlan.NAME}"))
+        assertEquals(true to 123, HealWatchdogPlan.parseLaunch("WATCHDOG_STARTED 123\n"))
+        assertEquals(false to 456, HealWatchdogPlan.parseLaunch("WATCHDOG_RUNNING 456\n"))
+        assertEquals(null, HealWatchdogPlan.parseLaunch("WATCHDOG_STARTED"))
+        assertEquals(null, HealWatchdogPlan.parseLaunch("WATCHDOG_STARTED 0"))
+    }
+
+    @Test fun bothShellStartsRequireFreshPositiveAuthorizationInsideTheStartLock() {
+        val authority = "ai.closepaw.mcpcredential"
+        val watchdog = HealWatchdogPlan.script(SelfRestartPlan.restartScript("ai.closepaw", AccessibilityServiceSetting.AGENT), authority)
+        val h1 = ShizukuHealPlan.buildHealCommand(authority)
+        for ((command, requireActive) in listOf(watchdog to false, h1 to true)) {
+            val authorization = HealWatchdogPlan.startAuthorization(authority, requireActive)
+            assertEquals(true, command.indexOf(ShizukuHealPlan.IDENTITY_PROBE_COMMAND) in
+                (command.indexOf("flock -n 8") + 1) until command.indexOf(authorization))
+            assertEquals(true, command.indexOf(authorization) in 0 until command.indexOf(ShizukuHealPlan.EXTRACTED_START_COMMAND))
+            assertEquals(true, authorization.contains("&& [ \"\$reply\" = 'Result: Bundle[{decision=go}]' ]"))
+            assertEquals(requireActive, authorization.contains("--arg maintenance"))
+        }
     }
 
     @Test fun selfRestartCommandStillWrapsTheSharedRestartScript() {

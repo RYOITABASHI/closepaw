@@ -958,7 +958,7 @@ class AgentService : AccessibilityService() {
     }
 
     private fun requestStopAll() {
-        McpMaintenance.active?.stopAdbWifiHeal()
+        McpMaintenance.active?.stopAutomaticHealing()
         ai.closepaw.rpc.RpcStopAllSignal.raise()
         val brains = McpServerController.brainSessions
         val observed = session
