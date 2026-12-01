@@ -139,6 +139,7 @@ internal object McpServerController {
     fun sync(context: Context) {
         val app = context.applicationContext
         runCatching { ai.closepaw.rpc.RpcResidency.sync(app) }
+        if (BuildConfig.PULL_SPIKE) syncPullSpike(app)
         val runStore = RunRecoveryStore.get(app)
         val store = McpSettingsStore(app)
         if (!store.isEnabled()) {
@@ -231,6 +232,20 @@ internal object McpServerController {
         handler?.clearSessions()
         Log.i(AUDIT_TAG, "mcp token regenerated")
         return fresh
+    }
+
+    /**
+     * B2-0 measurement spike entry point. The class exists only in
+     * `-PpullSpike=true` builds, so it is reached reflectively; in normal
+     * builds [BuildConfig.PULL_SPIKE] is compile-time false and this is
+     * never called.
+     */
+    private fun syncPullSpike(app: Context) {
+        runCatching {
+            val type = Class.forName("ai.closepaw.spike.PullSpikeResidency")
+            val instance = type.getField("INSTANCE").get(null)
+            type.getMethod("sync", Context::class.java).invoke(instance, app)
+        }
     }
 
     private fun stopLocked() {
