@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Device-originated RPC channel: settings section -->
+    <string name="rpc_section_title">RPC</string>
+    <string name="rpc_channel_title">Device-originated RPC channel</string>
+    <string name="rpc_channel_on_label">On</string>
+    <string name="rpc_channel_off_label">Off</string>
+    <string name="rpc_channel_on">This phone initiates the recovery RPC channel to the VM and keeps it connected.</string>
+    <string name="rpc_channel_off">Enrolled with the VM, but the RPC channel is off.</string>
+    <string name="rpc_status_not_enrolled_label">Not enrolled</string>
+    <string name="rpc_status_not_enrolled">Enroll this phone with the VM to activate the device-originated RPC channel used for recovery.</string>
+    <string name="rpc_status_enrolling_label">Enrolling…</string>
+    <string name="rpc_status_enrolling">Contacting the VM and verifying the new certificate.</string>
+    <string name="rpc_endpoint_label">Channel endpoint</string>
+    <string name="rpc_endpoint_placeholder">wss://vm.example.ts.net</string>
+    <string name="rpc_ca_label">RPC CA certificate (PEM or Base64 DER)</string>
+    <string name="rpc_token_label">Registration token (one-time)</string>
+    <string name="rpc_token_hint">Issue a fresh token on the VM first: enrollment must complete within 10 minutes of issuance. The token is used once, is never stored on this phone, and the field is cleared as soon as enrollment starts.</string>
+    <string name="rpc_enroll_button">Enroll and enable</string>
+    <string name="rpc_enroll_success">Enrolled. The RPC channel is enabled.</string>
+    <string name="rpc_enroll_failed">Enrollment failed. Check the endpoint, CA certificate and token, then try again.</string>
+    <string name="rpc_endpoint_invalid">The endpoint or CA certificate is invalid.</string>
+    <string name="rpc_token_stale">The registration token is outside its 10-minute window. Issue a new token on the VM and try again.</string>
+    <string name="rpc_already_enrolled">This device already has an enrolled identity.</string>
+    <string name="rpc_identity_rig">Rig: %1$s</string>
+    <string name="rpc_identity_device">Device: %1$s</string>
+    <string name="rpc_identity_key_version">Key version: %1$d</string>
+    <string name="rpc_identity_expires">Certificate expires: %1$s</string>
+    <string name="rpc_identity_endpoint">Endpoint: %1$s</string>
+    <string name="rpc_enrolled_note">Enrollment is one-time: the identity cannot be replaced or reset from this screen.</string>
+</resources>

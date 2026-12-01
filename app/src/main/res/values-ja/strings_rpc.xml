@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Device-originated RPC channel: settings section -->
+    <string name="rpc_section_title">RPC</string>
+    <string name="rpc_channel_title">端末発信RPCチャネル</string>
+    <string name="rpc_channel_on_label">オン</string>
+    <string name="rpc_channel_off_label">オフ</string>
+    <string name="rpc_channel_on">このスマホからVMへ復旧用RPCチャネルを開始し、接続を維持します。</string>
+    <string name="rpc_channel_off">VMへ登録済みですが、RPCチャネルはオフです。</string>
+    <string name="rpc_status_not_enrolled_label">未登録</string>
+    <string name="rpc_status_not_enrolled">復旧に使う端末発信RPCチャネルを有効にするため、このスマホをVMへ登録します。</string>
+    <string name="rpc_status_enrolling_label">登録中…</string>
+    <string name="rpc_status_enrolling">VMへ接続し、新しい証明書を検証しています。</string>
+    <string name="rpc_endpoint_label">チャネル接続先</string>
+    <string name="rpc_endpoint_placeholder">wss://vm.example.ts.net</string>
+    <string name="rpc_ca_label">RPC CA証明書（PEMまたはBase64 DER）</string>
+    <string name="rpc_token_label">登録トークン（ワンタイム）</string>
+    <string name="rpc_token_hint">先にVMで新しいトークンを発行してください。登録は発行から10分以内に完了する必要があります。トークンは一度だけ使われ、このスマホには保存されず、登録を開始した時点で入力欄から消去されます。</string>
+    <string name="rpc_enroll_button">登録して有効化</string>
+    <string name="rpc_enroll_success">登録しました。RPCチャネルを有効にしました。</string>
+    <string name="rpc_enroll_failed">登録に失敗しました。接続先、CA証明書、トークンを確認して再試行してください。</string>
+    <string name="rpc_endpoint_invalid">接続先またはCA証明書が正しくありません。</string>
+    <string name="rpc_token_stale">登録トークンが10分の有効期間を過ぎています。VMで新しいトークンを発行して再試行してください。</string>
+    <string name="rpc_already_enrolled">この端末には登録済みのIDがあります。</string>
+    <string name="rpc_identity_rig">リグ: %1$s</string>
+    <string name="rpc_identity_device">デバイス: %1$s</string>
+    <string name="rpc_identity_key_version">鍵バージョン: %1$d</string>
+    <string name="rpc_identity_expires">証明書の有効期限: %1$s</string>
+    <string name="rpc_identity_endpoint">接続先: %1$s</string>
+    <string name="rpc_enrolled_note">登録は一度きりです。この画面からIDの差し替えやリセットはできません。</string>
+</resources>
