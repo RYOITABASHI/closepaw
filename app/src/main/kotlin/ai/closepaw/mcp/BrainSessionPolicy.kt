@@ -103,11 +103,20 @@ object BrainSessionLimits {
     const val MAX_ACTIONS_PER_SESSION = 100
     const val MAX_SESSION_WALL_CLOCK_MS = 30 * 60 * 1000L
     /**
-     * Brain-liveness bound (5 min). A session is terminated as unresponsive when its brain
-     * makes no tool call for longer than this bound and no call is in flight.
-     * [MAX_SESSION_WALL_CLOCK_MS] is the separate 30-minute absolute expiry.
+     * Default brain-liveness bound (15 min). A session is terminated as unresponsive when
+     * its brain makes no tool call for longer than its bound and no call is in flight.
+     * The bound is per session: start_session may request one, resolved through
+     * [resolveStalenessMs]. [MAX_SESSION_WALL_CLOCK_MS] is the separate 30-minute
+     * absolute expiry.
      */
-    const val BRAIN_STALENESS_MS = 300_000L
+    const val DEFAULT_BRAIN_STALENESS_MS = 900_000L
+    const val MIN_BRAIN_STALENESS_MS = 60_000L
+    const val MAX_BRAIN_STALENESS_MS = MAX_SESSION_WALL_CLOCK_MS
+
+    /** Absent request → the default; any requested value is clamped into [MIN, MAX]. */
+    fun resolveStalenessMs(requestedMs: Long?): Long =
+        (requestedMs ?: DEFAULT_BRAIN_STALENESS_MS)
+            .coerceIn(MIN_BRAIN_STALENESS_MS, MAX_BRAIN_STALENESS_MS)
 
     const val MAX_WAIT_MS = 30_000L
     const val MAX_TYPE_TEXT_CHARS = 4_000

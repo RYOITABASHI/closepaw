@@ -80,7 +80,7 @@ class BrainSessionPolicyTest {
 
     @Test
     fun freshBrainActivityKeepsTheSession() {
-        val bound = BrainSessionLimits.BRAIN_STALENESS_MS
+        val bound = BrainSessionLimits.DEFAULT_BRAIN_STALENESS_MS
 
         assertFalse(BrainStaleness.shouldTerminate(1L, false, 1L, bound))
         assertFalse(BrainStaleness.shouldTerminate(1L, false, bound, bound))
@@ -88,7 +88,7 @@ class BrainSessionPolicyTest {
 
     @Test
     fun staleIdleBrainTerminatesTheSession() {
-        val bound = BrainSessionLimits.BRAIN_STALENESS_MS
+        val bound = BrainSessionLimits.DEFAULT_BRAIN_STALENESS_MS
 
         assertTrue(BrainStaleness.shouldTerminate(1L, false, bound + 2L, bound))
         assertTrue(BrainStaleness.shouldTerminate(1L, false, bound * 10, bound))
@@ -96,32 +96,72 @@ class BrainSessionPolicyTest {
 
     @Test
     fun brainIdleExactlyAtTheBoundKeepsTheSession() {
-        val bound = BrainSessionLimits.BRAIN_STALENESS_MS
+        val bound = BrainSessionLimits.DEFAULT_BRAIN_STALENESS_MS
 
         assertFalse(BrainStaleness.shouldTerminate(1L, false, 1L + bound, bound))
     }
 
     @Test
     fun staleBrainWithACallInFlightKeepsTheSession() {
-        val bound = BrainSessionLimits.BRAIN_STALENESS_MS
+        val bound = BrainSessionLimits.DEFAULT_BRAIN_STALENESS_MS
 
         assertFalse(BrainStaleness.shouldTerminate(1L, true, bound * 10, bound))
     }
 
     @Test
     fun unseededBrainTimestampsKeepTheSession() {
-        val bound = BrainSessionLimits.BRAIN_STALENESS_MS
+        val bound = BrainSessionLimits.DEFAULT_BRAIN_STALENESS_MS
 
         assertFalse(BrainStaleness.shouldTerminate(0L, false, Long.MAX_VALUE, bound))
         assertFalse(BrainStaleness.shouldTerminate(-1L, false, bound * 10, bound))
     }
 
     @Test
-    fun brainStalenessBoundIsFiveMinutesAndBelowTheWallClockLimit() {
-        val bound = BrainSessionLimits.BRAIN_STALENESS_MS
+    fun brainStalenessDefaultIsFifteenMinutesAndBelowTheWallClockLimit() {
+        val bound = BrainSessionLimits.DEFAULT_BRAIN_STALENESS_MS
 
-        assertEquals(300_000L, bound)
+        assertEquals(900_000L, bound)
         assertTrue(bound < BrainSessionLimits.MAX_SESSION_WALL_CLOCK_MS)
+    }
+
+    @Test
+    fun stalenessResolutionDefaultsWhenAbsent() {
+        assertEquals(900_000L, BrainSessionLimits.resolveStalenessMs(null))
+        assertEquals(
+            BrainSessionLimits.DEFAULT_BRAIN_STALENESS_MS,
+            BrainSessionLimits.resolveStalenessMs(null),
+        )
+    }
+
+    @Test
+    fun stalenessResolutionPassesThroughInRangeValues() {
+        assertEquals(60_000L, BrainSessionLimits.resolveStalenessMs(60_000L))
+        assertEquals(300_000L, BrainSessionLimits.resolveStalenessMs(300_000L))
+        assertEquals(900_000L, BrainSessionLimits.resolveStalenessMs(900_000L))
+        assertEquals(1_800_000L, BrainSessionLimits.resolveStalenessMs(1_800_000L))
+    }
+
+    @Test
+    fun stalenessResolutionClampsOutOfRangeValues() {
+        assertEquals(60_000L, BrainSessionLimits.resolveStalenessMs(0L))
+        assertEquals(60_000L, BrainSessionLimits.resolveStalenessMs(59_999L))
+        assertEquals(1_800_000L, BrainSessionLimits.resolveStalenessMs(1_800_001L))
+        assertEquals(1_800_000L, BrainSessionLimits.resolveStalenessMs(Long.MAX_VALUE))
+        assertEquals(
+            BrainSessionLimits.MAX_SESSION_WALL_CLOCK_MS,
+            BrainSessionLimits.resolveStalenessMs(Long.MAX_VALUE),
+        )
+    }
+
+    @Test
+    fun perSessionStalenessBoundsDriveTerminationIndependently() {
+        val lastSeen = 1_000L
+        val now = lastSeen + 300_001L
+
+        // The old fixed five-minute bound would terminate here; a fifteen-minute
+        // per-session bound keeps the session, a one-minute bound terminates it.
+        assertTrue(BrainStaleness.shouldTerminate(lastSeen, false, now, 60_000L))
+        assertFalse(BrainStaleness.shouldTerminate(lastSeen, false, now, 900_000L))
     }
 
     @Test
@@ -574,7 +614,7 @@ class BrainSessionPolicyTest {
 
     @Test
     fun callStartingAfterTheStalenessSamplePreventsTheClaim() {
-        val bound = BrainSessionLimits.BRAIN_STALENESS_MS
+        val bound = BrainSessionLimits.DEFAULT_BRAIN_STALENESS_MS
         val gate = BrainTerminalGate()
         val tracker = BrainActivityTracker(gate)
         tracker.seed(1L)
@@ -592,7 +632,7 @@ class BrainSessionPolicyTest {
 
     @Test
     fun callInFlightAtClaimTimeIsNeverStalenessTerminated() {
-        val bound = BrainSessionLimits.BRAIN_STALENESS_MS
+        val bound = BrainSessionLimits.DEFAULT_BRAIN_STALENESS_MS
         val gate = BrainTerminalGate()
         val tracker = BrainActivityTracker(gate)
         tracker.seed(1L)
@@ -604,7 +644,7 @@ class BrainSessionPolicyTest {
 
     @Test
     fun guardedStalenessClaimRefusesOnceTheGateIsClaimed() {
-        val bound = BrainSessionLimits.BRAIN_STALENESS_MS
+        val bound = BrainSessionLimits.DEFAULT_BRAIN_STALENESS_MS
         val gate = BrainTerminalGate()
         val tracker = BrainActivityTracker(gate)
         tracker.seed(1L)
@@ -616,7 +656,7 @@ class BrainSessionPolicyTest {
 
     @Test
     fun concurrentCallStartsNeverOverlapAStalenessClaim() {
-        val bound = BrainSessionLimits.BRAIN_STALENESS_MS
+        val bound = BrainSessionLimits.DEFAULT_BRAIN_STALENESS_MS
         val gate = BrainTerminalGate()
         val tracker = BrainActivityTracker(gate)
         tracker.seed(1L)

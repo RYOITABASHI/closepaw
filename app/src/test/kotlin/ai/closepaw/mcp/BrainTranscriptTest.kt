@@ -17,18 +17,19 @@ class BrainTranscriptTest {
         val goal = "private goal canary"
         val fingerprint = goalFingerprint(goal)
         val payload = BrainTranscript.sessionStarted(
-            fingerprint, "test", reqIdPresent = true, noncePresent = false,
+            fingerprint, "test", reqIdPresent = true, noncePresent = false, stalenessMs = 420_000L,
         )
 
         assertEquals(
             setOf(
                 "goalFingerprint", "origin", "hasReqId", "hasNonce",
-                "maxActions", "wallClockMs", "loopWindow", "loopSimilarity",
+                "maxActions", "wallClockMs", "stalenessMs", "loopWindow", "loopSimilarity",
             ),
             payload.keys,
         )
         assertEquals(JsonPrimitive(BrainSessionLimits.MAX_ACTIONS_PER_SESSION), payload["maxActions"])
         assertEquals(JsonPrimitive(BrainSessionLimits.MAX_SESSION_WALL_CLOCK_MS), payload["wallClockMs"])
+        assertEquals(JsonPrimitive(420_000L), payload["stalenessMs"])
         assertEquals(JsonPrimitive(BrainSessionLimits.LOOP_WINDOW), payload["loopWindow"])
         assertEquals(JsonPrimitive(BrainSessionLimits.LOOP_SIMILARITY_THRESHOLD), payload["loopSimilarity"])
         assertEquals(JsonPrimitive(fingerprint), payload["goalFingerprint"])
