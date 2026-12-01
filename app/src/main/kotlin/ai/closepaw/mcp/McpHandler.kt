@@ -659,6 +659,12 @@ class McpHandler(
                     "Supply both reqId and nonce to enable the callback."))
                 put("nonce", stringProp("Optional nonce for the result callback to Shelly. " +
                     "Supply both reqId and nonce to enable the callback."))
+                putJsonObject("stalenessMs") {
+                    put("type", "integer")
+                    put("description", "Optional brain-liveness bound in milliseconds: the session " +
+                        "ends as unresponsive after this long without a tool call. Defaults to " +
+                        "900000 (15 min); requested values are clamped to between 60000 and 1800000.")
+                }
             })
             add(sessionTool(TOOL_OBSERVE, "Observes the current screen.") {
                 putJsonObject("includeImage") {

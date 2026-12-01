@@ -14,7 +14,7 @@ object McpSessionArgs {
     private val jsonNumber = Regex("-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
 
     private val toolKeys = mapOf(
-        McpHandler.TOOL_START_SESSION to setOf("goal", "reqId", "nonce"),
+        McpHandler.TOOL_START_SESSION to setOf("goal", "reqId", "nonce", "stalenessMs"),
         McpHandler.TOOL_OBSERVE to setOf("runHandle", "includeImage"),
         McpHandler.TOOL_TAP to setOf("runHandle", "elementIndex"),
         McpHandler.TOOL_TAP_AT to setOf("runHandle", "x", "y"),
@@ -37,6 +37,7 @@ object McpSessionArgs {
                 requiredNonBlank(args, "goal", McpHandler.MAX_GOAL_CHARS)
                     ?: optionalString(args, "reqId", MAX_CORRELATION_CHARS)
                     ?: optionalString(args, "nonce", MAX_CORRELATION_CHARS)
+                    ?: stalenessError(args)
                     ?: if (classifyCorrelationPair(args) == CorrelationPair.MALFORMED) {
                         "reqId and nonce must be supplied together in the Shelly correlation format"
                     } else null
@@ -74,6 +75,19 @@ object McpSessionArgs {
     fun goal(args: JsonObject): String = checkNotNull(string(args, "goal"))
     fun reqId(args: JsonObject): String? = string(args, "reqId")
     fun nonce(args: JsonObject): String? = string(args, "nonce")
+
+    /**
+     * The session's effective brain-liveness bound: the requested `stalenessMs` clamped
+     * into the supported range, or the default when the argument is absent. Assumes
+     * validation succeeded, so a present value is an integer within [Long] range.
+     */
+    fun stalenessMs(args: JsonObject): Long =
+        BrainSessionLimits.resolveStalenessMs(integer(args, "stalenessMs", Long.MAX_VALUE))
+
+    private fun stalenessError(args: JsonObject): String? =
+        if ("stalenessMs" in args && integer(args, "stalenessMs", Long.MAX_VALUE) == null) {
+            "stalenessMs must be an integer"
+        } else null
 
     internal fun classifyCorrelationPair(args: JsonObject): CorrelationPair = when {
         "reqId" !in args && "nonce" !in args -> CorrelationPair.ABSENT

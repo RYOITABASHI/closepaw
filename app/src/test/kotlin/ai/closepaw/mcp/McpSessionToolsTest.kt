@@ -366,6 +366,42 @@ class McpSessionToolsTest {
     }
 
     @Test
+    fun startSessionStalenessArgumentResolvesDefaultsAndClamps() {
+        fun startArgs(input: String): JsonObject = Json.parseToJsonElement(input).jsonObject
+
+        val absent = startArgs("""{"goal":"Open notes"}""")
+        assertEquals(null, McpSessionArgs.validate("start_session", absent))
+        assertEquals(900_000L, McpSessionArgs.stalenessMs(absent))
+
+        val inRange = startArgs("""{"goal":"Open notes","stalenessMs":300000}""")
+        assertEquals(null, McpSessionArgs.validate("start_session", inRange))
+        assertEquals(300_000L, McpSessionArgs.stalenessMs(inRange))
+
+        val decimalForm = startArgs("""{"goal":"Open notes","stalenessMs":1.2e6}""")
+        assertEquals(null, McpSessionArgs.validate("start_session", decimalForm))
+        assertEquals(1_200_000L, McpSessionArgs.stalenessMs(decimalForm))
+
+        val belowMin = startArgs("""{"goal":"Open notes","stalenessMs":0}""")
+        assertEquals(null, McpSessionArgs.validate("start_session", belowMin))
+        assertEquals(60_000L, McpSessionArgs.stalenessMs(belowMin))
+
+        val aboveMax = startArgs("""{"goal":"Open notes","stalenessMs":3600000}""")
+        assertEquals(null, McpSessionArgs.validate("start_session", aboveMax))
+        assertEquals(1_800_000L, McpSessionArgs.stalenessMs(aboveMax))
+    }
+
+    @Test
+    fun startSessionStalenessArgumentRejectsNonIntegers() {
+        for (invalid in listOf("\"900000\"", "1.5", "true", "null", "-1", "{}", "[]")) {
+            val args = Json.parseToJsonElement("""{"goal":"Open notes","stalenessMs":$invalid}""").jsonObject
+            assertEquals(
+                "stalenessMs must be an integer",
+                McpSessionArgs.validate("start_session", args),
+            )
+        }
+    }
+
+    @Test
     fun finishRunValidatesOutcomeAndDefaultsToDone() {
         val running = "brain-running"
         val external = FakeExternalResults().apply { markRunning(running) }

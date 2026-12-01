@@ -177,6 +177,8 @@ internal class AgentServiceBrainSessions(
         val correlationIdentity: String?,
         val ownershipToken: BrainStart,
         val startedAtMs: Long = SystemClock.elapsedRealtime(),
+        /** This session's brain-liveness bound, resolved from the start arguments. */
+        val stalenessMs: Long = BrainSessionLimits.DEFAULT_BRAIN_STALENESS_MS,
     ) {
         val guard = BrainSessionGuard(startedAtMs)
         val mutex = Mutex()
@@ -371,6 +373,7 @@ internal class AgentServiceBrainSessions(
                 val brain = BrainSession(
                     claim.handle, session, service, fingerprint, cancelledFlag,
                     claim.pending, claim.correlationIdentity, claim, startedAtMs,
+                    stalenessMs = McpSessionArgs.stalenessMs(args),
                 )
                 claim.prepared = brain
                 check(brain.recorder.enabled) { "External session trace unavailable" }
@@ -394,7 +397,9 @@ internal class AgentServiceBrainSessions(
                     if (claim.abandoned) throw startStopped()
                     brain.record(
                         BrainTranscript.TYPE_SESSION_STARTED,
-                        BrainTranscript.sessionStarted(fingerprint, "mcp", reqId != null, nonce != null),
+                        BrainTranscript.sessionStarted(
+                            fingerprint, "mcp", reqId != null, nonce != null, brain.stalenessMs,
+                        ),
                     )
                     claim.transcriptStarted = true
                 }
@@ -457,6 +462,7 @@ internal class AgentServiceBrainSessions(
             return buildJsonObject {
                 put("runHandle", ready.handle)
                 put("status", "running")
+                put("stalenessMs", ready.stalenessMs)
             }
         } catch (e: Throwable) {
             val failure = if (e is McpTypedOpError || e is CancellationException || e !is Exception) e
@@ -660,7 +666,7 @@ internal class AgentServiceBrainSessions(
                                 lastSeenMs = brain.lastSeenMs(),
                                 inFlight = brain.hasCallInFlight(),
                                 nowMs = SystemClock.elapsedRealtime(),
-                                boundMs = BrainSessionLimits.BRAIN_STALENESS_MS,
+                                boundMs = brain.stalenessMs,
                             )
                     },
                 )

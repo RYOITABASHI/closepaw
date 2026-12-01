@@ -22,6 +22,7 @@ internal object BrainTranscript {
         origin: String,
         reqIdPresent: Boolean,
         noncePresent: Boolean,
+        stalenessMs: Long,
     ): JsonObject = buildJsonObject {
         put("goalFingerprint", goalFingerprint)
         put("origin", origin)
@@ -29,6 +30,7 @@ internal object BrainTranscript {
         put("hasNonce", noncePresent)
         put("maxActions", BrainSessionLimits.MAX_ACTIONS_PER_SESSION)
         put("wallClockMs", BrainSessionLimits.MAX_SESSION_WALL_CLOCK_MS)
+        put("stalenessMs", stalenessMs)
         put("loopWindow", BrainSessionLimits.LOOP_WINDOW)
         put("loopSimilarity", BrainSessionLimits.LOOP_SIMILARITY_THRESHOLD)
     }
