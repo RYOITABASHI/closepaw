@@ -486,4 +486,159 @@ class MaintenancePolicyTest {
         val cmd = SelfRestartPlan.buildCommand("ai.closepaw", AccessibilityServiceSetting.AGENT)
         assertEquals(true, cmd.contains(SelfRestartPlan.shellQuote(script)))
     }
+
+    @Test fun watchdogScriptEmitsWitnessLinesOnTheDecimatedCadence() {
+        val restart = SelfRestartPlan.restartScript("ai.closepaw", AccessibilityServiceSetting.AGENT)
+        val script = HealWatchdogPlan.script(restart, "ai.closepaw.mcpcredential")
+        // The witness line carries epoch, uptime, server pid:ticks, adbd pid and the
+        // watchdog's own pid, appended to the same log under the same rotation (trim).
+        assertEquals(true, script.contains("witness() {"))
+        assertEquals(true, script.contains("pidof shizuku_server"))
+        assertEquals(true, script.contains("pidof adbd"))
+        assertEquals(true, script.contains("echo \"W \$we \${wup:-0} \${sp:-0}:\${st:-0} \${ap:-0} \$\$\" >> \"\$LOG\"; trim; };"))
+        assertEquals(true, script.contains("w=\$((w+1)); if [ \"\$w\" -ge ${HealWatchdogPlan.WITNESS_EVERY_LOOPS} ]; then w=0; witness; fi;"))
+        assertEquals(450, HealWatchdogPlan.WITNESS_EVERY_LOOPS * HealWatchdogPlan.LOOP_S)
+        // The pre-existing log lines keep their exact shape; only rotation is factored out.
+        assertEquals(true, script.contains("log() { echo \"\$(date +%s) watchdog_pid=\$\$ \$*\" >> \"\$LOG\"; trim; };"))
+        assertEquals(false, script.contains("kill"))
+        assertEquals(false, Regex("&\\s*;").containsMatchIn(script))
+    }
+
+    @Test fun witnessProbeParsesAllThreeIdentities() {
+        val observation = IdentityWitnessPlan.parseProbe(
+            "WITNESS srv=32085:179612345 wd=29803:179600001 adbd=29968",
+        )
+        assertEquals(
+            WitnessObservation(
+                WitnessObs.Seen(WitnessProcess(32085, 179612345)),
+                WitnessObs.Seen(WitnessProcess(29803, 179600001)),
+                WitnessObs.Seen(29968),
+            ),
+            observation,
+        )
+        // Noise around the marker line is tolerated.
+        assertEquals(observation, IdentityWitnessPlan.parseProbe("junk\nWITNESS srv=32085:179612345 wd=29803:179600001 adbd=29968\n"))
+    }
+
+    @Test fun witnessProbeParsesAbsenceAndPartialReads() {
+        assertEquals(
+            WitnessObservation(WitnessObs.Absent, WitnessObs.Absent, WitnessObs.Absent),
+            IdentityWitnessPlan.parseProbe("WITNESS srv=: wd=: adbd="),
+        )
+        // A pid whose ticks could not be read is unobserved, never a fabricated identity.
+        assertEquals(
+            WitnessObservation(
+                WitnessObs.Unobserved,
+                WitnessObs.Seen(WitnessProcess(19517, 42)),
+                WitnessObs.Seen(1234),
+            ),
+            IdentityWitnessPlan.parseProbe("WITNESS srv=32085: wd=19517:42 adbd=1234"),
+        )
+        assertEquals(null, IdentityWitnessPlan.parseProbe("WITNESS srv=1:2 wd=3:4"))
+        assertEquals(null, IdentityWitnessPlan.parseProbe("srv=1:2 wd=3:4 adbd=5"))
+        assertEquals(null, IdentityWitnessPlan.parseProbe(""))
+    }
+
+    @Test fun witnessMergeEstablishesThenTracksTransitions() {
+        val t0 = 1_796_089_515_000L // 2026-12-01 10:45:15 JST, the last witnessed binder-ready.
+        val alive = WitnessObservation(
+            WitnessObs.Seen(WitnessProcess(32085, 111_000)),
+            WitnessObs.Seen(WitnessProcess(29803, 222_000)),
+            WitnessObs.Seen(29968),
+        )
+        val (established, firstTransitions) = IdentityWitnessPlan.merge(WitnessRecord(), alive, t0)
+        assertEquals(alive.server, established.server)
+        assertEquals(alive.watchdog, established.watchdog)
+        assertEquals(alive.adbd, established.adbd)
+        assertEquals(t0, established.observedAtMs)
+        // First observation of each field is a transition out of unobserved.
+        assertEquals(listOf("server", "watchdog", "adbd"), firstTransitions.map { it.field })
+        assertTrue(firstTransitions.all { it.from is WitnessObs.Unobserved })
+
+        val (steady, noTransitions) = IdentityWitnessPlan.merge(established, alive, t0 + 30_000)
+        assertEquals(established.copy(observedAtMs = t0 + 30_000), steady)
+        assertEquals(emptyList<WitnessTransition>(), noTransitions)
+
+        // The 2026-12-01 pattern: server and watchdog vanish together, adbd survives.
+        val died = alive.copy(server = WitnessObs.Absent, watchdog = WitnessObs.Absent)
+        val (afterDeath, deathTransitions) = IdentityWitnessPlan.merge(steady, died, t0 + 300_000)
+        assertEquals(listOf("server", "watchdog"), deathTransitions.map { it.field })
+        assertEquals(WitnessObs.Seen(29968), afterDeath.adbd)
+
+        // adbd restarting inside a window is its own transition.
+        val adbdRestarted = died.copy(adbd = WitnessObs.Seen(30111))
+        val (_, adbdTransitions) = IdentityWitnessPlan.merge(afterDeath, adbdRestarted, t0 + 330_000)
+        assertEquals(listOf("adbd"), adbdTransitions.map { it.field })
+        assertEquals(WitnessObs.Seen(29968), adbdTransitions.single().from)
+        assertEquals(WitnessObs.Seen(30111), adbdTransitions.single().to)
+
+        // Pid reuse (same pid, new start ticks) is a change of identity, not a match.
+        val reused = died.copy(server = WitnessObs.Seen(WitnessProcess(32085, 999_000)))
+        val (_, reuseTransitions) = IdentityWitnessPlan.merge(afterDeath, reused, t0 + 360_000)
+        assertEquals(listOf("server"), reuseTransitions.map { it.field })
+    }
+
+    @Test fun witnessMergeNeverLetsABlindPassOverwrite() {
+        val t0 = 1_796_089_515_000L
+        val alive = WitnessObservation(
+            WitnessObs.Seen(WitnessProcess(32085, 111_000)),
+            WitnessObs.Seen(WitnessProcess(29803, 222_000)),
+            WitnessObs.Seen(29968),
+        )
+        val (established, _) = IdentityWitnessPlan.merge(WitnessRecord(), alive, t0)
+        val (afterBlind, transitions) = IdentityWitnessPlan.merge(
+            established, WitnessObservation.UNOBSERVED, t0 + 30_000,
+        )
+        assertEquals(established, afterBlind)
+        assertEquals(emptyList<WitnessTransition>(), transitions)
+        // A partially blind pass updates only the fields it actually observed.
+        val partial = WitnessObservation(WitnessObs.Unobserved, WitnessObs.Absent, WitnessObs.Unobserved)
+        val (afterPartial, partialTransitions) = IdentityWitnessPlan.merge(established, partial, t0 + 60_000)
+        assertEquals(alive.server, afterPartial.server)
+        assertEquals(WitnessObs.Absent, afterPartial.watchdog)
+        assertEquals(listOf("watchdog"), partialTransitions.map { it.field })
+    }
+
+    @Test fun witnessRecordRoundTripsThroughJson() {
+        val record = WitnessRecord(
+            server = WitnessObs.Seen(WitnessProcess(16287, 555_000)),
+            watchdog = WitnessObs.Absent,
+            adbd = WitnessObs.Seen(29968),
+            observedAtMs = 1_796_093_130_000L,
+        )
+        assertEquals(record, IdentityWitnessPlan.decodeRecord(IdentityWitnessPlan.encodeRecord(record)))
+        assertEquals(WitnessRecord(), IdentityWitnessPlan.decodeRecord(IdentityWitnessPlan.encodeRecord(WitnessRecord())))
+        assertEquals(null, IdentityWitnessPlan.decodeRecord(null))
+        assertEquals(null, IdentityWitnessPlan.decodeRecord(""))
+        assertEquals(null, IdentityWitnessPlan.decodeRecord("not json"))
+        assertEquals(null, IdentityWitnessPlan.decodeRecord("[1,2,3]"))
+        // One malformed field degrades alone; the rest of the record survives.
+        val degraded = IdentityWitnessPlan.decodeRecord(
+            """{"server":{"state":"seen","value":{"pid":"x","startTicks":1}},"watchdog":{"state":"absent"},"adbd":{"state":"seen","value":{"pid":7}},"observedAtMs":9}""",
+        )
+        assertEquals(WitnessObs.Unobserved, degraded?.server)
+        assertEquals(WitnessObs.Absent, degraded?.watchdog)
+        assertEquals(WitnessObs.Seen(7), degraded?.adbd)
+        assertEquals(9L, degraded?.observedAtMs)
+    }
+
+    @Test fun witnessTransitionLineCarriesJstTimeAndBothStates() {
+        val transition = WitnessTransition(
+            IdentityWitnessPlan.FIELD_SERVER,
+            WitnessObs.Seen(WitnessProcess(32085, 111_000)),
+            WitnessObs.Absent,
+        )
+        val line = IdentityWitnessPlan.transitionLine(transition, 1_796_089_515_000L)
+        assertTrue(line.contains("\"at\":\"2026-12-01T10:45:15+09:00\""))
+        assertTrue(line.contains("\"atMs\":1796089515000"))
+        assertTrue(line.contains("\"field\":\"server\""))
+        assertTrue(line.contains("\"from\":{\"pid\":32085,\"startTicks\":111000}"))
+        assertTrue(line.contains("\"to\":null"))
+        val firstSeen = IdentityWitnessPlan.transitionLine(
+            WitnessTransition(IdentityWitnessPlan.FIELD_ADBD, WitnessObs.Unobserved, WitnessObs.Seen(29968)),
+            1_796_089_515_000L,
+        )
+        assertTrue(firstSeen.contains("\"from\":\"unobserved\""))
+        assertTrue(firstSeen.contains("\"to\":{\"pid\":29968}"))
+    }
 }

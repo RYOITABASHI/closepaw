@@ -1,5 +1,20 @@
 package ai.closepaw.app
 
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+
 internal enum class AccessibilityRecoveryPlan {
     NO_OP, APPEND, TOGGLE_REBIND;
 
@@ -445,6 +460,14 @@ internal object HealWatchdogPlan {
     const val ABSENT_GRACE_S = 20
     /** Periodic check (in loops) for a live server whose binder never reached ClosePaw. */
     const val CHECK_EVERY_LOOPS = 20
+    /**
+     * Witness line cadence, in loops (death-evidence bundle W-1, 2026-12-01): one line
+     * per [WITNESS_EVERY_LOOPS] × [LOOP_S] = 450 s, i.e. 192 lines/day. A witness line is
+     * at most ~48 B (~9 KB/day); with the periodic ask lines (~21 KB/day worst case) the
+     * combined stream stays under the 32 KiB the log rotation always retains, so the
+     * retained window covers at least 24 h even in the healthy steady state.
+     */
+    const val WITNESS_EVERY_LOOPS = 30
     const val STARTED_MARKER = "WATCHDOG_STARTED"
     const val RUNNING_MARKER = "WATCHDOG_RUNNING"
     const val METHOD = "selfRestart"
@@ -531,10 +554,12 @@ internal object HealWatchdogPlan {
             {
             flock -n 9 || exit 0;
             PIDF=$PID_FILE; LOG=$LOG_FILE; echo §§ > "§PIDF";
-            log() { echo "§(date +%s) watchdog_pid=§§ §*" >> "§LOG"; if [ "§(wc -c < "§LOG")" -gt 65536 ]; then tail -c 32768 "§LOG" > "§LOG.t" && mv "§LOG.t" "§LOG"; fi; };
+            trim() { if [ "§(wc -c < "§LOG")" -gt 65536 ]; then tail -c 32768 "§LOG" > "§LOG.t" && mv "§LOG.t" "§LOG"; fi; };
+            log() { echo "§(date +%s) watchdog_pid=§§ §*" >> "§LOG"; trim; };
+            witness() { we=§(date +%s); wup=§(cut -d' ' -f1 /proc/uptime); wup=§{wup%%.*}; sp=§(pidof shizuku_server 2>/dev/null | cut -d' ' -f1); st=; if [ -n "§sp" ]; then st=§(sed -n 's/^.*) //p' "/proc/§sp/stat" 2>/dev/null | awk '{print §20}'); fi; ap=§(pidof adbd 2>/dev/null | cut -d' ' -f1); echo "W §we §{wup:-0} §{sp:-0}:§{st:-0} §{ap:-0} §§" >> "§LOG"; trim; };
             ask() { r=§(timeout 5 content call --uri content://$authority --method $METHOD 2>&1) || r=; last=§(echo "§r" | grep -o '$DECISION_KEY=[a-z_]*' | head -n 1 | cut -d= -f2); case "§r" in 'Result: Bundle[{$DECISION_KEY=${ExternalSelfRestartPlan.GO}}]') log "selfRestart go (§1)"; $restartScript; log "restart sequence done";; 'Result: Bundle[{$DECISION_KEY=${ExternalSelfRestartPlan.NOT_NEEDED}}]') log "binder ready server_pid=§(pidof shizuku_server) (§1)";; *) log "selfRestart §(echo "§r" | grep -o '$DECISION_KEY=[a-z_]*' | head -n 1) (§1)";; esac; };
             retry_ask() { t=0; while :; do ask "§1"; case "§last" in $TRANSIENT_DECISIONS) t=§((t+1)); [ "§t" -ge $RETRY_MAX ] && break; sleep $RETRY_S;; *) break;; esac; done; };
-            log "start"; absent_since=; n=0; next_start=0; attempts=;
+            log "start"; absent_since=; n=0; w=0; next_start=0; attempts=;
             while :; do
               read -r uptime idle < /proc/uptime; now=§{uptime%%.*};
               if pidof shizuku_server >/dev/null 2>&1; then absent_since=;
@@ -566,6 +591,7 @@ internal object HealWatchdogPlan {
                 fi;
               fi;
               n=§((n+1)); if [ "§n" -ge $CHECK_EVERY_LOOPS ]; then n=0; if pidof shizuku_server >/dev/null 2>&1; then ask periodic; [ "§last" = ${ExternalSelfRestartPlan.HEAL_IN_FLIGHT} ] && n=${CHECK_EVERY_LOOPS - 1}; fi; fi;
+              w=§((w+1)); if [ "§w" -ge $WITNESS_EVERY_LOOPS ]; then w=0; witness; fi;
               sleep $LOOP_S;
             done;
             } 9>>$INSTANCE_LOCK_FILE
@@ -588,4 +614,262 @@ internal object HealWatchdogPlan {
         done;
         exit 1
     """.trimIndent().replace("§", "$")
+}
+
+/** A process identity that survives pid reuse: pid plus start ticks from /proc/<pid>/stat. */
+internal data class WitnessProcess(val pid: Int, val startTicks: Long)
+
+/**
+ * One field's observation in a single witness pass. [Unobserved] means no surface could
+ * read the field this pass; it never overwrites a stored value and never produces a
+ * transition, so a blind pass can neither fabricate a death nor erase one.
+ */
+internal sealed interface WitnessObs<out T> {
+    data class Seen<T>(val value: T) : WitnessObs<T>
+    data object Absent : WitnessObs<Nothing>
+    data object Unobserved : WitnessObs<Nothing>
+}
+
+/** What one witness probe saw; [UNOBSERVED] when no surface answered at all. */
+internal data class WitnessObservation(
+    val server: WitnessObs<WitnessProcess>,
+    val watchdog: WitnessObs<WitnessProcess>,
+    val adbd: WitnessObs<Int>,
+) {
+    val anyObserved: Boolean
+        get() = server !is WitnessObs.Unobserved ||
+            watchdog !is WitnessObs.Unobserved ||
+            adbd !is WitnessObs.Unobserved
+
+    companion object {
+        val UNOBSERVED: WitnessObservation =
+            WitnessObservation(WitnessObs.Unobserved, WitnessObs.Unobserved, WitnessObs.Unobserved)
+    }
+}
+
+/** The durable last-seen record: per field, the last state actually observed. */
+internal data class WitnessRecord(
+    val server: WitnessObs<WitnessProcess> = WitnessObs.Unobserved,
+    val watchdog: WitnessObs<WitnessProcess> = WitnessObs.Unobserved,
+    val adbd: WitnessObs<Int> = WitnessObs.Unobserved,
+    /** Wall time of the last pass that observed at least one field; 0 when none ever did. */
+    val observedAtMs: Long = 0L,
+)
+
+/** One field's change between the stored record and a fresh observation. */
+internal data class WitnessTransition(
+    val field: String,
+    val from: WitnessObs<*>,
+    val to: WitnessObs<*>,
+)
+
+/**
+ * Death-evidence witness (bundle W-2, 2026-12-01): the pure half of the app-side
+ * last-seen record. The maintenance pass probes the Shizuku server, the layer-2
+ * watchdog and adbd once per pass over the surfaces it already uses, folds the
+ * observation into the durable record via [merge], and logs every transition, so the
+ * next unexplained death leaves a timeline: if the adbd pid changed across the death
+ * window, adbd restarted inside it; if it did not, adbd is cleared. Observation only —
+ * nothing here feeds a heal decision.
+ */
+internal object IdentityWitnessPlan {
+    const val FIELD_SERVER = "server"
+    const val FIELD_WATCHDOG = "watchdog"
+    const val FIELD_ADBD = "adbd"
+    const val PROBE_MARKER = "WITNESS"
+
+    /**
+     * One probe for all three identities, in the [ShizukuHealPlan.IDENTITY_PROBE_COMMAND]
+     * idiom: start ticks are read by stripping through the last ") " so spaces in comm
+     * cannot shift the field (field 20 of the remainder = field 22 of /proc/<pid>/stat).
+     * A pid whose ticks cannot be read is reported with empty ticks (the parser maps it
+     * to [WitnessObs.Unobserved], never to a fabricated identity); the watchdog pid is
+     * taken from its pid file and accepted only when the process cmdline ends with the
+     * watchdog's name (the residency probe's check), so a stale pid file or a recycled
+     * pid reads as absent rather than as a live stranger.
+     */
+    val PROBE_COMMAND: String =
+        "sp=\$(pidof shizuku_server 2>/dev/null | cut -d' ' -f1); " +
+            "case \"\$sp\" in ''|0|*[!0-9]*) sp=;; esac; " +
+            "st=; if [ -n \"\$sp\" ]; then " +
+            "st=\$(sed -n 's/^.*) //p' \"/proc/\$sp/stat\" 2>/dev/null | awk '{print \$20}'); " +
+            "case \"\$st\" in ''|*[!0-9]*) st=;; esac; fi; " +
+            "wp=\$(cat ${HealWatchdogPlan.PID_FILE} 2>/dev/null); " +
+            "case \"\$wp\" in ''|0|*[!0-9]*) wp=;; esac; " +
+            "if [ -n \"\$wp\" ]; then " +
+            "wn=\$(tr '\\000' '\\n' 2>/dev/null < \"/proc/\$wp/cmdline\" | tail -n 1); " +
+            "[ \"\$wn\" = \"${HealWatchdogPlan.NAME}\" ] || wp=; fi; " +
+            "wt=; if [ -n \"\$wp\" ]; then " +
+            "wt=\$(sed -n 's/^.*) //p' \"/proc/\$wp/stat\" 2>/dev/null | awk '{print \$20}'); " +
+            "case \"\$wt\" in ''|*[!0-9]*) wt=;; esac; fi; " +
+            "if [ -z \"\$wt\" ]; then wp=; fi; " +
+            "ap=\$(pidof adbd 2>/dev/null | cut -d' ' -f1); " +
+            "case \"\$ap\" in ''|0|*[!0-9]*) ap=;; esac; " +
+            "echo \"$PROBE_MARKER srv=\$sp:\$st wd=\$wp:\$wt adbd=\$ap\""
+
+    /** Parses one probe output; null when the marker line is missing or malformed. */
+    fun parseProbe(output: String): WitnessObservation? {
+        val line = output.lineSequence().map { it.trim() }
+            .firstOrNull { it.startsWith("$PROBE_MARKER ") } ?: return null
+        val fields = line.removePrefix("$PROBE_MARKER ").split(' ').mapNotNull { token ->
+            val i = token.indexOf('=')
+            if (i <= 0) null else token.substring(0, i) to token.substring(i + 1)
+        }.toMap()
+        if (fields.keys != setOf("srv", "wd", "adbd")) return null
+        return WitnessObservation(
+            server = parseProcess(fields.getValue("srv")),
+            watchdog = parseProcess(fields.getValue("wd")),
+            adbd = parsePid(fields.getValue("adbd")),
+        )
+    }
+
+    private fun parseProcess(value: String): WitnessObs<WitnessProcess> {
+        val pidPart = value.substringBefore(':')
+        if (pidPart.isEmpty()) return WitnessObs.Absent
+        val pid = pidPart.toIntOrNull()?.takeIf { it > 0 } ?: return WitnessObs.Unobserved
+        val ticks = value.substringAfter(':', "").toLongOrNull()?.takeIf { it >= 0 }
+            ?: return WitnessObs.Unobserved
+        return WitnessObs.Seen(WitnessProcess(pid, ticks))
+    }
+
+    private fun parsePid(value: String): WitnessObs<Int> {
+        if (value.isEmpty()) return WitnessObs.Absent
+        return value.toIntOrNull()?.takeIf { it > 0 }?.let { WitnessObs.Seen(it) }
+            ?: WitnessObs.Unobserved
+    }
+
+    /**
+     * Folds [observation] into [record]. An [WitnessObs.Unobserved] field keeps the
+     * stored value and yields no transition; any other difference (including the first
+     * observation of a field, whose `from` is [WitnessObs.Unobserved]) is a transition.
+     */
+    fun merge(
+        record: WitnessRecord,
+        observation: WitnessObservation,
+        nowMs: Long,
+    ): Pair<WitnessRecord, List<WitnessTransition>> {
+        val transitions = mutableListOf<WitnessTransition>()
+        fun <T> fold(field: String, stored: WitnessObs<T>, observed: WitnessObs<T>): WitnessObs<T> {
+            if (observed is WitnessObs.Unobserved) return stored
+            if (observed != stored) transitions += WitnessTransition(field, stored, observed)
+            return observed
+        }
+        val merged = WitnessRecord(
+            server = fold(FIELD_SERVER, record.server, observation.server),
+            watchdog = fold(FIELD_WATCHDOG, record.watchdog, observation.watchdog),
+            adbd = fold(FIELD_ADBD, record.adbd, observation.adbd),
+            observedAtMs = if (observation.anyObserved) nowMs else record.observedAtMs,
+        )
+        return merged to transitions
+    }
+
+    fun encodeRecord(record: WitnessRecord): String = buildJsonObject {
+        put(FIELD_SERVER, encodeObs(record.server) { process ->
+            buildJsonObject {
+                put("pid", process.pid)
+                put("startTicks", process.startTicks)
+            }
+        })
+        put(FIELD_WATCHDOG, encodeObs(record.watchdog) { process ->
+            buildJsonObject {
+                put("pid", process.pid)
+                put("startTicks", process.startTicks)
+            }
+        })
+        put(FIELD_ADBD, encodeObs(record.adbd) { pid -> buildJsonObject { put("pid", pid) } })
+        put("observedAtMs", record.observedAtMs)
+    }.toString()
+
+    /**
+     * Decodes a stored record; null when the text is not a JSON object at all. A single
+     * malformed field degrades to [WitnessObs.Unobserved] without discarding the rest.
+     */
+    fun decodeRecord(text: String?): WitnessRecord? {
+        if (text.isNullOrBlank()) return null
+        val root = try {
+            Json.parseToJsonElement(text).jsonObject
+        } catch (e: Exception) {
+            return null
+        }
+        return WitnessRecord(
+            server = decodeProcessObs(root[FIELD_SERVER]),
+            watchdog = decodeProcessObs(root[FIELD_WATCHDOG]),
+            adbd = decodePidObs(root[FIELD_ADBD]),
+            observedAtMs = root["observedAtMs"]?.jsonPrimitive?.longOrNull ?: 0L,
+        )
+    }
+
+    private fun <T> encodeObs(obs: WitnessObs<T>, encodeValue: (T) -> JsonObject): JsonObject =
+        buildJsonObject {
+            when (obs) {
+                is WitnessObs.Seen -> {
+                    put("state", "seen")
+                    put("value", encodeValue(obs.value))
+                }
+                WitnessObs.Absent -> put("state", "absent")
+                WitnessObs.Unobserved -> put("state", "unobserved")
+            }
+        }
+
+    private fun decodeProcessObs(element: JsonElement?): WitnessObs<WitnessProcess> {
+        val obj = element as? JsonObject ?: return WitnessObs.Unobserved
+        return when (obj["state"]?.jsonPrimitive?.contentOrNull) {
+            "seen" -> {
+                val value = obj["value"] as? JsonObject ?: return WitnessObs.Unobserved
+                val pid = value["pid"]?.jsonPrimitive?.longOrNull
+                    ?.takeIf { it > 0 && it <= Int.MAX_VALUE }?.toInt()
+                val ticks = value["startTicks"]?.jsonPrimitive?.longOrNull?.takeIf { it >= 0 }
+                if (pid != null && ticks != null) {
+                    WitnessObs.Seen(WitnessProcess(pid, ticks))
+                } else {
+                    WitnessObs.Unobserved
+                }
+            }
+            "absent" -> WitnessObs.Absent
+            else -> WitnessObs.Unobserved
+        }
+    }
+
+    private fun decodePidObs(element: JsonElement?): WitnessObs<Int> {
+        val obj = element as? JsonObject ?: return WitnessObs.Unobserved
+        return when (obj["state"]?.jsonPrimitive?.contentOrNull) {
+            "seen" -> {
+                val value = obj["value"] as? JsonObject ?: return WitnessObs.Unobserved
+                value["pid"]?.jsonPrimitive?.longOrNull
+                    ?.takeIf { it > 0 && it <= Int.MAX_VALUE }?.toInt()
+                    ?.let { WitnessObs.Seen(it) } ?: WitnessObs.Unobserved
+            }
+            "absent" -> WitnessObs.Absent
+            else -> WitnessObs.Unobserved
+        }
+    }
+
+    /**
+     * One transitions-log line: JST timestamp (ISO offset) plus epoch ms, the field, and
+     * both states — a seen process as {"pid","startTicks"} (adbd: {"pid"}), absent as
+     * null, unobserved (only possible as `from`, for a first observation) as a string.
+     */
+    fun transitionLine(transition: WitnessTransition, atMs: Long): String = buildJsonObject {
+        put("at", Instant.ofEpochMilli(atMs).atZone(JST).format(LINE_TIME_FORMAT))
+        put("atMs", atMs)
+        put("field", transition.field)
+        put("from", renderObs(transition.from))
+        put("to", renderObs(transition.to))
+    }.toString()
+
+    private fun renderObs(obs: WitnessObs<*>): JsonElement = when (obs) {
+        is WitnessObs.Seen -> when (val value = obs.value) {
+            is WitnessProcess -> buildJsonObject {
+                put("pid", value.pid)
+                put("startTicks", value.startTicks)
+            }
+            is Int -> buildJsonObject { put("pid", value) }
+            else -> JsonNull
+        }
+        WitnessObs.Absent -> JsonNull
+        WitnessObs.Unobserved -> JsonPrimitive("unobserved")
+    }
+
+    private val JST: ZoneId = ZoneId.of("Asia/Tokyo")
+    private val LINE_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ISO_OFFSET_DATE_TIME
 }
