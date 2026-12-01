@@ -76,6 +76,7 @@ class RpcConnectionManager(
     private var disconnectReason: String? = null
     private var welcome: RpcWelcome? = null
     private var explicitRetry = false
+    private val unlockTracker = RpcUnlockTracker()
 
     /** The welcome carries peer resume positions and the opaque lease description. */
     private val welcomes = MutableStateFlow<RpcWelcome?>(null)
@@ -169,6 +170,7 @@ class RpcConnectionManager(
 
     private fun tick() {
         val unlocked = users.isUserUnlocked
+        val unlockEdge = unlockTracker.sample(unlocked)
         val previousStatus = status
         status = if (unlocked) credentials.status() else RpcCredentialStatus(null, RpcCredentialState.UNAVAILABLE)
         if (!unlocked || status.state == RpcCredentialState.NOT_ENROLLED) {
@@ -177,7 +179,21 @@ class RpcConnectionManager(
             return
         }
         move(RpcLifecycleEvent.ENABLE)
-        if (status.state == RpcCredentialState.UNAVAILABLE || status.state == RpcCredentialState.EXPIRED) {
+        if (status.state == RpcCredentialState.UNAVAILABLE) {
+            // Credential material is temporarily unreadable (e.g. this
+            // process was born before the first unlock and keystore / CE
+            // storage access has not recovered): retry with backoff
+            // instead of parking in AUTH_BLOCKED. The status is re-read
+            // on every tick; once it recovers, the explicit-retry path
+            // below fires on the UNAVAILABLE-to-usable transition.
+            if (socket != null) closeSocket("credentials_unavailable")
+            if (lifecycle.state != RpcState.BACKOFF) {
+                move(RpcLifecycleEvent.AUTH_FAILURE_RETRYABLE)
+                scheduleRetry(null)
+            }
+            return
+        }
+        if (status.state == RpcCredentialState.EXPIRED) {
             if (socket != null) closeSocket("credentials_unavailable")
             move(RpcLifecycleEvent.AUTH_FAILURE)
             return
@@ -211,6 +227,11 @@ class RpcConnectionManager(
         }
         if (activeNetwork == null) return
 
+        // A fresh user unlock is an explicit-retry trigger: it is the
+        // event that proves credential storage is reachable again, and it
+        // must free a manager parked by a BFU-era failure (AUTH_BLOCKED)
+        // or waiting out a backoff, without waiting for the deadline.
+        if (unlockEdge) explicitRetry = true
         if (explicitRetry || previousStatus.identity != status.identity ||
             previousStatus.state == RpcCredentialState.UNAVAILABLE) {
             explicitRetry = false
@@ -405,15 +426,28 @@ class RpcConnectionManager(
 
     private fun fail(reason: String, auth: Boolean = false, retryAfterMs: Long? = null, cancelSocket: Boolean = true) {
         closeSocket(reason, cancelSocket)
-        if (auth) move(RpcLifecycleEvent.AUTH_FAILURE)
-        else {
-            move(RpcLifecycleEvent.IO_FAILURE)
-            if (lifecycle.state == RpcState.BACKOFF) {
-                val at = now()
-                retryAt = at + RpcTiming.backoff(attempts, retryAfterMs).coerceAtMost(Long.MAX_VALUE - at)
-                attempts = (attempts + 1).coerceAtMost(9)
-                pulse.trySend(Unit)
-            }
+        // An auth failure observed while the credential store is
+        // unreachable (user still locked, or the provider reads
+        // UNAVAILABLE) is transient — at the TLS layer it is
+        // indistinguishable from a bad certificate, but BFU must never
+        // park the client permanently. rpcAuthFailureEvent routes it to
+        // the retryable event; only a rejection with usable material in
+        // hand while unlocked parks in AUTH_BLOCKED.
+        val event = if (auth) {
+            rpcAuthFailureEvent(users.isUserUnlocked, status.state)
+        } else {
+            RpcLifecycleEvent.IO_FAILURE
+        }
+        move(event)
+        if (event != RpcLifecycleEvent.AUTH_FAILURE) scheduleRetry(retryAfterMs)
+    }
+
+    private fun scheduleRetry(retryAfterMs: Long?) {
+        if (lifecycle.state == RpcState.BACKOFF) {
+            val at = now()
+            retryAt = at + RpcTiming.backoff(attempts, retryAfterMs).coerceAtMost(Long.MAX_VALUE - at)
+            attempts = (attempts + 1).coerceAtMost(9)
+            pulse.trySend(Unit)
         }
     }
 

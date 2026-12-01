@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.IBinder
 import android.util.Log
 import kotlinx.coroutines.CancellationException
@@ -22,7 +23,8 @@ import kotlinx.coroutines.launch
 class McpRecoveryReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
-        if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) return
+        if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED &&
+            action != Intent.ACTION_USER_UNLOCKED) return
         val app = context.applicationContext
         if (McpRecoveryService.ensureStarted(app, action, refresh = true)) return
 
@@ -31,6 +33,12 @@ class McpRecoveryReceiver : BroadcastReceiver() {
             try {
                 McpServerController.sync(app)
                 McpServerController.checkRecovery()
+                if (action == Intent.ACTION_USER_UNLOCKED) {
+                    // The resident service's own unlock receiver covers
+                    // the already-running case; this fallback covers a
+                    // cold process woken by the broadcast itself.
+                    runCatching { ai.closepaw.rpc.RpcResidency.requestReconnect("user_unlocked") }
+                }
             } catch (e: Exception) {
                 Log.w("ClosePawMcpAudit", "MCP broadcast recovery failed ($action)", e)
             } finally {
@@ -43,6 +51,35 @@ class McpRecoveryReceiver : BroadcastReceiver() {
 class McpRecoveryService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var watchdog: Job? = null
+
+    /**
+     * USER_UNLOCKED is the trigger that proves credential-encrypted
+     * storage is reachable again. A process born before the first unlock
+     * (BFU) can hold an RPC connection manager parked by a BFU-era auth
+     * failure; on unlock, sync residency (creating the manager if the
+     * endpoint was never started) and poke an explicit reconnect so the
+     * channel recovers without a process restart.
+     */
+    private val unlockReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != Intent.ACTION_USER_UNLOCKED) return
+            scope.launch {
+                try {
+                    McpServerController.sync(applicationContext)
+                    ai.closepaw.rpc.RpcResidency.requestReconnect("user_unlocked")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "MCP unlock recovery failed", e)
+                }
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        runCatching { registerReceiver(unlockReceiver, IntentFilter(Intent.ACTION_USER_UNLOCKED)) }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -92,6 +129,7 @@ class McpRecoveryService : Service() {
 
     override fun onDestroy() {
         resident = false
+        runCatching { unregisterReceiver(unlockReceiver) }
         scope.cancel()
         super.onDestroy()
     }

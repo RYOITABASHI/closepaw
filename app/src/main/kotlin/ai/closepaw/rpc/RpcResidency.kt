@@ -18,6 +18,17 @@ object RpcResidency {
     @Synchronized
     fun transport(): RpcTransport? = manager
 
+    /**
+     * Pokes the live connection manager (if any) to retry now. Driven by
+     * the USER_UNLOCKED path: a manager parked in AUTH_BLOCKED by a
+     * BFU-era failure, or waiting out a backoff, retries immediately on
+     * unlock instead of waiting for a process restart.
+     */
+    @Synchronized
+    fun requestReconnect(reason: String) {
+        manager?.requestReconnect(reason)
+    }
+
     @Synchronized
     fun sync(context: Context) {
         // The unified STOP-ALL state is evaluated even when the endpoint

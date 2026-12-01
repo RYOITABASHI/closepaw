@@ -6,7 +6,7 @@ enum class RpcState { DISABLED, WAIT_NETWORK, CONNECTING, ACTIVE, BACKOFF, AUTH_
 
 internal enum class RpcLifecycleEvent {
     ENABLE, DISABLE, NETWORK_READY, NETWORK_LOST, NETWORK_CHANGED, DRAINED,
-    WELCOME, AUTH_FAILURE, IO_FAILURE, RETRY_TIMER, EXPLICIT_RETRY, STOP_ALL, RESUME,
+    WELCOME, AUTH_FAILURE, AUTH_FAILURE_RETRYABLE, IO_FAILURE, RETRY_TIMER, EXPLICIT_RETRY, STOP_ALL, RESUME,
 }
 
 internal class RpcLifecycle(initial: RpcState = RpcState.DISABLED) {
@@ -30,6 +30,11 @@ internal class RpcLifecycle(initial: RpcState = RpcState.DISABLED) {
                 RpcState.SUSPENDED -> RpcState.AUTH_BLOCKED
                 else -> state
             }
+            RpcLifecycleEvent.AUTH_FAILURE_RETRYABLE -> when (state) {
+                RpcState.WAIT_NETWORK, RpcState.CONNECTING, RpcState.ACTIVE, RpcState.BACKOFF,
+                RpcState.SUSPENDED, RpcState.AUTH_BLOCKED -> RpcState.BACKOFF
+                else -> state
+            }
             RpcLifecycleEvent.IO_FAILURE -> when (state) {
                 RpcState.CONNECTING, RpcState.ACTIVE -> RpcState.BACKOFF
                 else -> state
@@ -46,6 +51,34 @@ internal class RpcLifecycle(initial: RpcState = RpcState.DISABLED) {
             }
             RpcLifecycleEvent.RESUME -> if (state == RpcState.SUSPENDED) RpcState.WAIT_NETWORK else state
         }
+    }
+}
+
+/**
+ * Routes an authentication failure to its lifecycle event. A failure seen
+ * while the credential store cannot be read — the user has not unlocked
+ * yet (BFU: key material lives in credential-encrypted storage), or the
+ * provider currently reports UNAVAILABLE — is transient and must retry
+ * with backoff, never park. A failure with usable material in hand while
+ * unlocked is a genuinely rejected credential and keeps the AUTH_BLOCKED
+ * treatment.
+ */
+internal fun rpcAuthFailureEvent(userUnlocked: Boolean, credentialState: RpcCredentialState): RpcLifecycleEvent =
+    if (!userUnlocked || credentialState == RpcCredentialState.UNAVAILABLE) {
+        RpcLifecycleEvent.AUTH_FAILURE_RETRYABLE
+    } else {
+        RpcLifecycleEvent.AUTH_FAILURE
+    }
+
+/** Detects locked-to-unlocked transitions from per-tick lock samples. */
+internal class RpcUnlockTracker {
+    private var unlocked = false
+
+    /** Returns true exactly once per locked-to-unlocked transition. */
+    fun sample(nowUnlocked: Boolean): Boolean {
+        val edge = nowUnlocked && !unlocked
+        unlocked = nowUnlocked
+        return edge
     }
 }
 

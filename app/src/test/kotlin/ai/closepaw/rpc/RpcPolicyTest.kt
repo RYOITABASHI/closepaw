@@ -51,6 +51,70 @@ class RpcPolicyTest {
         assertTrue(RpcTiming.stable(600_000))
     }
 
+    @Test fun authFailureWhileLockedRetriesInsteadOfParking() {
+        // (a) A failure seen while the credential store is unreachable —
+        // user still locked (BFU), or the provider reads UNAVAILABLE —
+        // routes to the retryable event, never to the parking one.
+        assertEquals(RpcLifecycleEvent.AUTH_FAILURE_RETRYABLE,
+            rpcAuthFailureEvent(userUnlocked = false, credentialState = RpcCredentialState.ENROLLED))
+        assertEquals(RpcLifecycleEvent.AUTH_FAILURE_RETRYABLE,
+            rpcAuthFailureEvent(userUnlocked = false, credentialState = RpcCredentialState.UNAVAILABLE))
+        assertEquals(RpcLifecycleEvent.AUTH_FAILURE_RETRYABLE,
+            rpcAuthFailureEvent(userUnlocked = true, credentialState = RpcCredentialState.UNAVAILABLE))
+        // The retryable event lands in BACKOFF (the retry-timer state)
+        // from every state an auth failure can be raised in, including a
+        // previously parked AUTH_BLOCKED whose store became unreadable.
+        for (state in listOf(RpcState.WAIT_NETWORK, RpcState.CONNECTING, RpcState.ACTIVE,
+            RpcState.BACKOFF, RpcState.SUSPENDED, RpcState.AUTH_BLOCKED)) {
+            val machine = RpcLifecycle(state)
+            machine.move(RpcLifecycleEvent.AUTH_FAILURE_RETRYABLE)
+            assertEquals(state.name, RpcState.BACKOFF, machine.state)
+        }
+        // BACKOFF exits on the retry timer once credentials recover.
+        val machine = RpcLifecycle(RpcState.CONNECTING)
+        machine.move(RpcLifecycleEvent.AUTH_FAILURE_RETRYABLE)
+        assertEquals(RpcState.BACKOFF, machine.state)
+        machine.move(RpcLifecycleEvent.RETRY_TIMER)
+        assertEquals(RpcState.CONNECTING, machine.state)
+    }
+
+    @Test fun unlockEdgeTriggersImmediateRetry() {
+        // (b) The tracker fires exactly once per locked-to-unlocked edge.
+        val tracker = RpcUnlockTracker()
+        assertFalse(tracker.sample(false))
+        assertTrue(tracker.sample(true))
+        assertFalse(tracker.sample(true))
+        assertFalse(tracker.sample(false))
+        assertTrue(tracker.sample(true))
+        // The explicit retry the unlock path drives exits both the parked
+        // and the backoff state immediately, without waiting for the
+        // backoff deadline.
+        val parked = RpcLifecycle(RpcState.AUTH_BLOCKED)
+        parked.move(RpcLifecycleEvent.EXPLICIT_RETRY)
+        assertEquals(RpcState.CONNECTING, parked.state)
+        val backingOff = RpcLifecycle(RpcState.BACKOFF)
+        backingOff.move(RpcLifecycleEvent.EXPLICIT_RETRY)
+        assertEquals(RpcState.CONNECTING, backingOff.state)
+    }
+
+    @Test fun authFailureWhileUnlockedWithUsableCredentialStillParks() {
+        // (c) A rejection with usable material in hand while unlocked is
+        // a genuinely invalid credential: the routing keeps AUTH_FAILURE
+        // and the park keeps its existing exits (explicit retry only).
+        assertEquals(RpcLifecycleEvent.AUTH_FAILURE,
+            rpcAuthFailureEvent(userUnlocked = true, credentialState = RpcCredentialState.ENROLLED))
+        assertEquals(RpcLifecycleEvent.AUTH_FAILURE,
+            rpcAuthFailureEvent(userUnlocked = true, credentialState = RpcCredentialState.EXPIRING_SOON))
+        assertEquals(RpcLifecycleEvent.AUTH_FAILURE,
+            rpcAuthFailureEvent(userUnlocked = true, credentialState = RpcCredentialState.EXPIRED))
+        val machine = RpcLifecycle(RpcState.CONNECTING)
+        machine.move(RpcLifecycleEvent.AUTH_FAILURE)
+        assertEquals(RpcState.AUTH_BLOCKED, machine.state)
+        machine.move(RpcLifecycleEvent.RETRY_TIMER)
+        machine.move(RpcLifecycleEvent.NETWORK_READY)
+        assertEquals(RpcState.AUTH_BLOCKED, machine.state)
+    }
+
     @Test fun timingBounds() {
         val upper: (Long) -> Long = { it }
         assertEquals(0L, RpcTiming.backoff(0, null) { 0 })
