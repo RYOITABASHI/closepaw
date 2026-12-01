@@ -1,13 +1,23 @@
 package ai.closepaw.platform.virtualdisplay
 
 import android.util.Log
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.util.concurrent.TimeUnit
 import rikka.shizuku.Shizuku
+
+/**
+ * Bounded stdout capture of a shell command run through Shizuku (mirrors the adb
+ * channel's ShellResult shape). [exitCode] is null on timeout or spawn failure.
+ */
+data class ShizukuShellResult(val stdout: String, val exitCode: Int?, val truncated: Boolean = false)
 
 /** Executes shell commands through Shizuku with timeout handling. */
 internal class ShizukuShellExecutor {
         companion object {
                 private const val TAG = "ShizukuShellExec"
+                private const val MAX_CAPTURED_OUTPUT_BYTES = 64 * 1024
+                private const val DRAIN_JOIN_MS = 1_000L
         }
 
         /**
@@ -38,6 +48,81 @@ internal class ShizukuShellExecutor {
                         else Log.e(TAG, "Failed to execute shell command: $shown", e)
                         -1
                 }
+        }
+
+        /**
+         * [execute] with bounded stdout capture, for commands whose output is parsed.
+         * Both streams are drained concurrently so a chatty command cannot block on a
+         * full pipe; stderr is drained and discarded. Only the program name is logged:
+         * captured commands may embed long generated scripts.
+         */
+        fun executeCapturing(
+                command: Array<String>,
+                timeoutMs: Long,
+                maxOutputBytes: Int = MAX_CAPTURED_OUTPUT_BYTES,
+        ): ShizukuShellResult {
+                return try {
+                        val process = newProcessViaShizuku(command)
+                        val stdout = BoundedCapture(maxOutputBytes)
+                        val stderr = BoundedCapture(maxOutputBytes)
+                        val outThread = drainAsync(process.inputStream, stdout)
+                        val errThread = drainAsync(process.errorStream, stderr)
+                        if (!waitForProcess(process, timeoutMs, TimeUnit.MILLISECONDS)) {
+                                process.destroy()
+                                outThread.join(DRAIN_JOIN_MS)
+                                errThread.join(DRAIN_JOIN_MS)
+                                Log.e(TAG, "Shell command timed out: ${command.firstOrNull()}")
+                                return ShizukuShellResult(stdout.text(), null, stdout.truncated)
+                        }
+                        outThread.join(DRAIN_JOIN_MS)
+                        errThread.join(DRAIN_JOIN_MS)
+                        ShizukuShellResult(stdout.text(), process.exitValue(), stdout.truncated)
+                } catch (e: Exception) {
+                        Log.e(
+                                TAG,
+                                "Failed to execute shell command: ${command.firstOrNull()}: ${e.javaClass.simpleName}",
+                        )
+                        ShizukuShellResult("", null, false)
+                }
+        }
+
+        private fun drainAsync(stream: InputStream, capture: BoundedCapture): Thread =
+                Thread {
+                                try {
+                                        val chunk = ByteArray(8192)
+                                        while (true) {
+                                                val count = stream.read(chunk)
+                                                if (count < 0) break
+                                                capture.append(chunk, count)
+                                        }
+                                } catch (_: Exception) {
+                                        // Stream closed by destroy(); keep what was captured.
+                                }
+                        }
+                        .apply {
+                                isDaemon = true
+                                start()
+                        }
+
+        /** Thread-safe bounded byte capture; [truncated] once the input exceeded the cap. */
+        private class BoundedCapture(private val maxBytes: Int) {
+                private val buffer = ByteArrayOutputStream()
+                @Volatile var truncated = false
+                        private set
+
+                fun append(chunk: ByteArray, count: Int) {
+                        synchronized(buffer) {
+                                val room = maxBytes - buffer.size()
+                                if (room <= 0) {
+                                        truncated = true
+                                        return
+                                }
+                                if (count > room) truncated = true
+                                buffer.write(chunk, 0, minOf(count, room))
+                        }
+                }
+
+                fun text(): String = synchronized(buffer) { buffer.toString(Charsets.UTF_8.name()) }
         }
 
         /**

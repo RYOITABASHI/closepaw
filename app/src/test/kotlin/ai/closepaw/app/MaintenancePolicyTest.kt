@@ -331,12 +331,58 @@ class MaintenancePolicyTest {
         assertEquals("go", HealWatchdogPlan.startDecision(false, requireActive = true))
     }
 
-    @Test fun watchdogEnsureIsDueOnConnectionAndThenRateLimited() {
-        assertEquals(false, HealWatchdogPlan.ensureDue(false, true, 0, null))
-        assertEquals(true, HealWatchdogPlan.ensureDue(true, true, 1, 0))
-        assertEquals(true, HealWatchdogPlan.ensureDue(true, false, 0, null))
-        assertEquals(false, HealWatchdogPlan.ensureDue(true, false, 599_999, 0))
-        assertEquals(true, HealWatchdogPlan.ensureDue(true, false, 600_000, 0))
+    @Test fun watchdogProbeReportsResidency() {
+        assertEquals(WatchdogResidency.Resident(77), HealWatchdogPlan.parseProbe("WATCHDOG_RUNNING 77\n"))
+        assertEquals(WatchdogResidency.Absent, HealWatchdogPlan.parseProbe("WATCHDOG_ABSENT\n"))
+        assertEquals(WatchdogResidency.Unknown, HealWatchdogPlan.parseProbe(""))
+        assertEquals(WatchdogResidency.Unknown, HealWatchdogPlan.parseProbe("WATCHDOG_RUNNING"))
+        assertEquals(WatchdogResidency.Unknown, HealWatchdogPlan.parseProbe("WATCHDOG_RUNNING 0"))
+        assertEquals(WatchdogResidency.Unknown, HealWatchdogPlan.parseProbe("noise"))
+        val probe = HealWatchdogPlan.probeCommand()
+        assertEquals(false, probe.contains("§"))
+        // The probe is read-only: it never kills a legacy instance or starts anything.
+        assertEquals(false, probe.contains("kill"))
+        assertEquals(false, probe.contains("nohup"))
+        assertEquals(true, probe.contains("cat ${HealWatchdogPlan.PID_FILE}"))
+        assertEquals(true, probe.contains("matches ${HealWatchdogPlan.NAME}"))
+        assertEquals(true, probe.contains("echo \"WATCHDOG_RUNNING \$p\""))
+        assertEquals(true, probe.contains("echo ${HealWatchdogPlan.ABSENT_MARKER}"))
+    }
+
+    @Test fun watchdogEnsurePrefersTheShizukuSurface() {
+        assertEquals(WatchdogSurface.SHIZUKU, HealWatchdogPlan.preferredSurface(true, true))
+        assertEquals(WatchdogSurface.SHIZUKU, HealWatchdogPlan.preferredSurface(true, false))
+        assertEquals(WatchdogSurface.CHANNEL, HealWatchdogPlan.preferredSurface(false, true))
+        assertEquals(null, HealWatchdogPlan.preferredSurface(false, false))
+    }
+
+    @Test fun watchdogEnsureDeploysOnAbsenceAndDegradesWithoutASurface() {
+        fun a(
+            residency: WatchdogResidency,
+            surface: Boolean = true,
+            attemptThrottled: Boolean = false,
+            degradedThrottled: Boolean = false,
+        ) = HealWatchdogPlan.ensureAction(residency, surface, attemptThrottled, degradedThrottled)
+        // Resident: nothing to do, whatever the surfaces.
+        assertEquals(WatchdogEnsureAction.NONE, a(WatchdogResidency.Resident(5)))
+        assertEquals(WatchdogEnsureAction.NONE, a(WatchdogResidency.Resident(5), surface = false))
+        // Absent with a surface: deploy now; a throttled attempt waits for the next pass.
+        assertEquals(WatchdogEnsureAction.DEPLOY, a(WatchdogResidency.Absent))
+        assertEquals(WatchdogEnsureAction.NONE, a(WatchdogResidency.Absent, attemptThrottled = true))
+        // Absent with no surface: a named degraded state, re-recorded at most per interval.
+        assertEquals(WatchdogEnsureAction.DEGRADED_ABSENT, a(WatchdogResidency.Absent, surface = false))
+        assertEquals(
+            WatchdogEnsureAction.NONE,
+            a(WatchdogResidency.Absent, surface = false, degradedThrottled = true),
+        )
+        // Unconfirmable residency behaves like absence, with its own degraded record.
+        assertEquals(WatchdogEnsureAction.DEPLOY, a(WatchdogResidency.Unknown))
+        assertEquals(WatchdogEnsureAction.NONE, a(WatchdogResidency.Unknown, attemptThrottled = true))
+        assertEquals(WatchdogEnsureAction.DEGRADED_UNCONFIRMED, a(WatchdogResidency.Unknown, surface = false))
+        assertEquals(
+            WatchdogEnsureAction.NONE,
+            a(WatchdogResidency.Unknown, surface = false, degradedThrottled = true),
+        )
     }
 
     @Test fun shizukuHealRespectsAttemptLimits() {
