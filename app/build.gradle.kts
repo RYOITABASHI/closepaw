@@ -11,6 +11,13 @@ plugins {
     id("com.jaredsburrows.license") version "0.9.8"
 }
 
+// B2-0 measurement spike (device-receiver design §8, M1(b)/M2): passing
+// -PpullSpike=true compiles the pull-spike source sets in and sets
+// BuildConfig.PULL_SPIKE. Normal builds are unaffected — the flag defaults
+// to false, no spike sources are on the compile path, and the single
+// reflective hook in McpServerController is behind the compile-time flag.
+val pullSpikeEnabled = (findProperty("pullSpike") as? String)?.toBoolean() ?: false
+
 android {
     namespace = "ai.closepaw"
     compileSdk = 36
@@ -22,6 +29,8 @@ android {
         targetSdk = 36
         versionCode = (project.findProperty("VERSION_CODE") as String).toInt()
         versionName = project.findProperty("VERSION_NAME") as String
+
+        buildConfigField("boolean", "PULL_SPIKE", pullSpikeEnabled.toString())
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -54,6 +63,21 @@ android {
             val releaseSigning = signingConfigs.getByName("release")
             if (releaseSigning.storeFile != null) {
                 signingConfig = releaseSigning
+            }
+            if (pullSpikeEnabled) {
+                // The spike entry point is reached via reflection; keep it.
+                proguardFile("src/pullspike/proguard-rules.pro")
+            }
+        }
+    }
+
+    sourceSets {
+        if (pullSpikeEnabled) {
+            getByName("main") {
+                kotlin.srcDir("src/pullspike/kotlin")
+            }
+            getByName("test") {
+                kotlin.srcDir("src/pullspikeTest/kotlin")
             }
         }
     }

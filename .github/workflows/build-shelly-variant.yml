@@ -7,6 +7,10 @@ on:
         description: 'Override the prerelease tag (default shelly-v0.1.0-<run_number>)'
         required: false
         default: ''
+      pull_spike:
+        description: 'Build the B2-0 pull-spike variant (-PpullSpike=true; artifact only, never published as a release)'
+        required: false
+        default: 'false'
   push:
     branches:
       - shelly-trusted-caller
@@ -70,6 +74,12 @@ jobs:
           --tests 'ai.closepaw.rpc.RpcStopAllJournalTest'
           --tests 'ai.closepaw.rpc.RpcStopAllSignalTest'
 
+      - name: Unit tests (B2-0 pull spike, spike builds only)
+        if: ${{ inputs.pull_spike == 'true' }}
+        run: >
+          ./gradlew :app:testDebugUnitTest -PpullSpike=true
+          --tests 'ai.closepaw.spike.PullSpikeLogicTest'
+
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -99,6 +109,7 @@ jobs:
         run: >
           ./gradlew :app:assembleRelease
           -PVERSION_NAME=0.1.0-shelly.${{ github.run_number }}
+          ${{ inputs.pull_spike == 'true' && '-PpullSpike=true' || '' }}
 
       - name: Verify APK signature
         id: apk
@@ -108,7 +119,7 @@ jobs:
           apksigner="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner"
           "$apksigner" verify --print-certs "$apk" | tee "$RUNNER_TEMP/certs.txt"
           grep -q "certificate SHA-256 digest: d5f43923a8f60ed3418202db8d7747110bf691479954db9b31e1acfcf2747258" "$RUNNER_TEMP/certs.txt"
-          out="ClosePaw-shelly-${{ github.run_number }}.apk"
+          out="ClosePaw-${{ inputs.pull_spike == 'true' && 'spike' || 'shelly' }}-${{ github.run_number }}.apk"
           cp "$apk" "$RUNNER_TEMP/$out"
           echo "path=$RUNNER_TEMP/$out" >> "$GITHUB_OUTPUT"
           echo "name=$out" >> "$GITHUB_OUTPUT"
@@ -122,6 +133,9 @@ jobs:
             ${{ runner.temp }}/certs.txt
 
   publish:
+    # Spike builds are measurement artifacts only: they are uploaded as run
+    # artifacts by the build job and must never become a published release.
+    if: ${{ inputs.pull_spike != 'true' }}
     needs: [test, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
