@@ -70,6 +70,7 @@ internal class McpMaintenance(
         recordHeal("shizuku_binder_reacquired")
     }
     private val healPrefs by lazy { app.getSharedPreferences(HEAL_PREFS, Context.MODE_PRIVATE) }
+    private val witnessStore by lazy { IdentityWitnessStore(app) }
     private val shizukuAttempts = ArrayDeque<Long>()
     private val adbWifiAttempts = ArrayDeque<Long>()
     private val deviceOps = McpDeviceOps(app) { Log.i(TAG, it) }
@@ -305,6 +306,57 @@ internal class McpMaintenance(
         recordHeal(if (started) "heal_watchdog_started" else "heal_watchdog_running", "watchdog_pid=$pid")
     }
 
+    /**
+     * Death-evidence witness (bundle W-2, 2026-12-01): once per recovery pass, probe the
+     * server / watchdog / adbd identities over the same surfaces the pass already uses
+     * (Shizuku shell preferred, adb channel fallback — the [HealWatchdogPlan] order) and
+     * fold them into the durable last-seen record, logging every transition. Pure
+     * observation: the result feeds no heal decision, and a pass with no surface records
+     * nothing but [WitnessObservation.UNOBSERVED], which by construction cannot
+     * overwrite a stored identity.
+     */
+    private suspend fun witnessIdentities(): String {
+        val (shizukuSurface, channelSurface) = try {
+            (shizuku.isAvailable() && shizuku.hasPermission()) to channel.isConnected()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Witness surface evaluation failed: ${e.javaClass.simpleName}")
+            false to false
+        }
+        val surface = HealWatchdogPlan.preferredSurface(shizukuSurface, channelSurface)
+        val observation = if (surface == null) {
+            WitnessObservation.UNOBSERVED
+        } else {
+            val output = try {
+                when (surface) {
+                    WatchdogSurface.SHIZUKU -> shizuku.executeShellCommandCapturing(
+                        arrayOf("sh", "-c", IdentityWitnessPlan.PROBE_COMMAND), WITNESS_PROBE_TIMEOUT_MS,
+                    ).takeIf { it.exitCode == 0 && !it.truncated }?.stdout
+                    WatchdogSurface.CHANNEL -> channel.exec(IdentityWitnessPlan.PROBE_COMMAND, WITNESS_PROBE_TIMEOUT_MS)
+                        .takeIf { it.exitCode == 0 && !it.truncated }?.stdout
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Witness probe failed: ${e.javaClass.simpleName}")
+                null
+            }
+            output?.let { IdentityWitnessPlan.parseProbe(it) } ?: WitnessObservation.UNOBSERVED
+        }
+        val now = System.currentTimeMillis()
+        val stored = witnessStore.load()
+        val (merged, transitions) = IdentityWitnessPlan.merge(stored, observation, now)
+        if (transitions.isNotEmpty()) {
+            witnessStore.appendTransitions(transitions.map { IdentityWitnessPlan.transitionLine(it, now) })
+            for (transition in transitions) {
+                Log.i(TAG, "Identity witness transition field=${transition.field}")
+            }
+        }
+        if (merged != stored) witnessStore.save(merged)
+        return if (observation.anyObserved) "recorded" else "unobserved"
+    }
+
     /** Reports whether a self restart dispatched by the previous process brought the binder back. */
     private fun verifyPendingSelfRestart() {
         val pendingAt = healPrefs.getLong(PREF_SELF_RESTART_PENDING_AT, 0L)
@@ -350,6 +402,9 @@ internal class McpMaintenance(
                 }
                 lastCheck = Check(System.currentTimeMillis(), accessibility, adb, shizukuState, watchdog)
                 Log.i(TAG, "Recovery check accessibility=$accessibility adb=$adb shizuku=$shizukuState")
+                // Death-evidence witness (W-2): observation only, after the heal steps,
+                // and through checkStep so it can never fail or alter the pass.
+                checkStep("witness") { witnessIdentities() }
             } finally {
                 recoveryCheck.unlock()
             }
@@ -853,6 +908,7 @@ internal class McpMaintenance(
         private const val PREF_SELF_RESTART_PENDING_AT = "selfRestartPendingAt"
         private const val WATCHDOG_LAUNCH_TIMEOUT_MS = 10_000L
         private const val WATCHDOG_PROBE_TIMEOUT_MS = 5_000L
+        private const val WITNESS_PROBE_TIMEOUT_MS = 5_000L
         private const val SURFACE_SHIZUKU = 1
         private const val SURFACE_CHANNEL = 2
 
