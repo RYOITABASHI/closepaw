@@ -389,6 +389,27 @@ internal object ExternalSelfRestartPlan {
     }
 }
 
+/** A surface that can probe and deploy the layer-2 watchdog, in preference order. */
+internal enum class WatchdogSurface { SHIZUKU, CHANNEL }
+
+/** What a watchdog residency probe found; [Unknown] covers probe failure and unparseable output. */
+internal sealed interface WatchdogResidency {
+    data class Resident(val pid: Int) : WatchdogResidency
+    data object Absent : WatchdogResidency
+    data object Unknown : WatchdogResidency
+
+    /** The name surfaced in recovery status. */
+    val wireName: String
+        get() = when (this) {
+            is Resident -> "resident"
+            Absent -> "absent"
+            Unknown -> "unknown"
+        }
+}
+
+/** The watchdog ensure decision for one recovery pass. */
+internal enum class WatchdogEnsureAction { NONE, DEPLOY, DEGRADED_ABSENT, DEGRADED_UNCONFIRMED }
+
 /**
  * Heal layer 2 watchdog: a shell-uid loop, detached like H-3, that restarts a vanished Shizuku
  * server from the extracted libraries and then asks ClosePaw (shell-only `content call`) whether
@@ -398,12 +419,10 @@ internal object ExternalSelfRestartPlan {
 internal object HealWatchdogPlan {
     const val NAME = "closepaw-heal-watchdog-v2"
     private const val LEGACY_NAME = "closepaw-heal-watchdog-v1"
-    private const val ENSURE_INTERVAL_MS = 10 * 60_000L
+    /** A persisting degraded residency state is re-recorded at most this often. */
+    const val DEGRADED_RECORD_INTERVAL_MS = 10 * 60_000L
     const val START_METHOD = "authorizeShizukuStart"
     const val REQUIRE_ACTIVE = "maintenance"
-
-    fun ensureDue(connected: Boolean, reconnected: Boolean, nowMs: Long, lastEnsureMs: Long?): Boolean =
-        connected && (reconnected || lastEnsureMs == null || nowMs - lastEnsureMs >= ENSURE_INTERVAL_MS)
 
     fun startDecision(stopped: Boolean?, requireActive: Boolean): String = when {
         stopped == true -> "stopped"
@@ -451,6 +470,59 @@ internal object HealWatchdogPlan {
         }
         val pid = fields[1].toIntOrNull()?.takeIf { it > 0 } ?: return null
         return started to pid
+    }
+
+    const val ABSENT_MARKER = "WATCHDOG_ABSENT"
+
+    /** Read-only residency probe: the same pid-file + cmdline check [launchCommand] performs. */
+    fun probeCommand(): String = """
+        matches() {
+          case "§p" in ''|0|*[!0-9]*) return 1;; esac;
+          [ "§(tr '\000' '\n' 2>/dev/null < /proc/§p/cmdline | tail -n 1)" = "§1" ];
+        };
+        p=§(cat $PID_FILE 2>/dev/null);
+        if matches $NAME; then echo "$RUNNING_MARKER §p"; else echo $ABSENT_MARKER; fi
+    """.trimIndent().replace("§", "$")
+
+    fun parseProbe(output: String): WatchdogResidency {
+        if (output.trim() == ABSENT_MARKER) return WatchdogResidency.Absent
+        return parseLaunch(output)?.let { WatchdogResidency.Resident(it.second) }
+            ?: WatchdogResidency.Unknown
+    }
+
+    /** The deployment surface to use; the Shizuku surface wins whenever the server is up. */
+    fun preferredSurface(shizukuAvailable: Boolean, channelConnected: Boolean): WatchdogSurface? = when {
+        shizukuAvailable -> WatchdogSurface.SHIZUKU
+        channelConnected -> WatchdogSurface.CHANNEL
+        else -> null
+    }
+
+    /**
+     * One recovery pass of the watchdog ensure, decided from the probed residency.
+     * A resident watchdog needs nothing. Absence deploys at once (the launch is
+     * idempotent, so an unconfirmable probe also deploys and lets the launch's own
+     * residency check arbitrate). With no surface at all the state is degraded, not
+     * silent: it is recorded, rate-limited by [DEGRADED_RECORD_INTERVAL_MS].
+     */
+    fun ensureAction(
+        residency: WatchdogResidency,
+        surfaceAvailable: Boolean,
+        attemptThrottled: Boolean,
+        degradedThrottled: Boolean,
+    ): WatchdogEnsureAction = when (residency) {
+        is WatchdogResidency.Resident -> WatchdogEnsureAction.NONE
+        WatchdogResidency.Absent -> when {
+            !surfaceAvailable ->
+                if (degradedThrottled) WatchdogEnsureAction.NONE else WatchdogEnsureAction.DEGRADED_ABSENT
+            attemptThrottled -> WatchdogEnsureAction.NONE
+            else -> WatchdogEnsureAction.DEPLOY
+        }
+        WatchdogResidency.Unknown -> when {
+            !surfaceAvailable ->
+                if (degradedThrottled) WatchdogEnsureAction.NONE else WatchdogEnsureAction.DEGRADED_UNCONFIRMED
+            attemptThrottled -> WatchdogEnsureAction.NONE
+            else -> WatchdogEnsureAction.DEPLOY
+        }
     }
 
     fun script(restartScript: String, authority: String): String {

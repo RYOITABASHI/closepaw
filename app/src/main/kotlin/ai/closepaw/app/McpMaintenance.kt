@@ -56,9 +56,13 @@ internal class McpMaintenance(
     /** Set while a live server is known but this process holds no binder (heal v2 H-2). */
     @Volatile private var unreachableIdentity: ShizukuServerIdentity.Present? = null
     private var lastTerminalCheckMs: Long? = null
-    private var lastWatchdogEnsureMs: Long? = null
     private var lastWatchdogAttemptMs: Long? = null
-    private var lastWatchdogConnectionMs: Long? = null
+    private var lastWatchdogDegradedMs: Long? = null
+    private var lastWatchdogSurfaceMask = 0
+    private var lastWatchdogResidentPid: Int? = null
+
+    /** Latest probed layer-2 watchdog residency, surfaced in status(). */
+    @Volatile private var watchdogResidency: WatchdogResidency = WatchdogResidency.Unknown
     private val healAuthority = "${app.packageName}.mcpcredential"
     private val shizukuBinderReceivedListener = Shizuku.OnBinderReceivedListener {
         lastShizukuPing = ShizukuPingSample(true, SystemClock.elapsedRealtime())
@@ -77,7 +81,13 @@ internal class McpMaintenance(
         automaticHealingStopped = true
     }
 
-    private data class Check(val atMs: Long, val accessibility: String, val adb: String, val shizuku: String)
+    private data class Check(
+        val atMs: Long,
+        val accessibility: String,
+        val adb: String,
+        val shizuku: String,
+        val watchdog: String,
+    )
     private data class Heal(val atMs: Long, val detail: String)
 
     @Volatile private var lastCheck: Check? = null
@@ -95,6 +105,11 @@ internal class McpMaintenance(
         put("accessibility", check?.accessibility ?: "pending")
         put("adb", check?.adb ?: "pending")
         put("shizuku", check?.shizuku ?: "pending")
+        put("watchdog", check?.watchdog ?: "pending")
+        put(
+            "watchdogPid",
+            (watchdogResidency as? WatchdogResidency.Resident)?.pid?.let(::JsonPrimitive) ?: JsonNull,
+        )
         put("lastHealAtMs", heal?.atMs?.let(::JsonPrimitive) ?: JsonNull)
         put("lastHeal", heal?.detail?.let(::JsonPrimitive) ?: JsonNull)
         put("writeSecureSettingsGranted", app.canWriteSecureSettings())
@@ -179,20 +194,80 @@ internal class McpMaintenance(
         return decision
     }
 
-    /** Starts the layer-2 watchdog over the adb channel while it is available (idempotent). */
-    private suspend fun ensureWatchdog() {
+    /**
+     * Keeps the layer-2 watchdog resident, evaluated on every recovery pass. Probes and
+     * deployments prefer the Shizuku shell surface — usable whenever the server is up —
+     * and fall back to the adb channel, so residency no longer depends on the channel
+     * the watchdog exists to outlive (drill 2026-12-01: channel down + watchdog not
+     * resident left no start surface at all). Returns the residency name for status().
+     */
+    private suspend fun ensureWatchdog(): String {
         val now = SystemClock.elapsedRealtime()
-        val connected = channel.isConnected()
-        val connectionMs = if (connected) channel.portStatus().lastSuccessfulAt else null
-        if (!connected) {
-            lastWatchdogEnsureMs = null
+        val (shizukuSurface, channelSurface) = try {
+            (shizuku.isAvailable() && shizuku.hasPermission()) to channel.isConnected()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Watchdog surface evaluation failed: ${e.javaClass.simpleName}")
+            false to false
+        }
+        val mask = (if (shizukuSurface) SURFACE_SHIZUKU else 0) or
+            (if (channelSurface) SURFACE_CHANNEL else 0)
+        if ((mask and lastWatchdogSurfaceMask.inv()) != 0) {
+            // A surface (re)appeared: deployment gets a fresh, unthrottled opportunity,
+            // mirroring the reconnect rule the channel-only ensure used.
             lastWatchdogAttemptMs = null
         }
-        val reconnected = connectionMs != lastWatchdogConnectionMs
-        if (reconnected) lastWatchdogEnsureMs = null
-        if (!HealWatchdogPlan.ensureDue(connected, reconnected, now, lastWatchdogEnsureMs)) return
-        if (!reconnected && lastWatchdogAttemptMs?.let { now - it < McpRecoveryService.CHECK_INTERVAL_MS } == true) return
-        lastWatchdogConnectionMs = connectionMs
+        lastWatchdogSurfaceMask = mask
+        val surface = HealWatchdogPlan.preferredSurface(shizukuSurface, channelSurface)
+        val residency = if (surface == null) WatchdogResidency.Unknown else probeWatchdog(surface)
+        watchdogResidency = residency
+        val attemptThrottled =
+            lastWatchdogAttemptMs?.let { now - it < McpRecoveryService.CHECK_INTERVAL_MS } == true
+        val degradedThrottled =
+            lastWatchdogDegradedMs?.let { now - it < HealWatchdogPlan.DEGRADED_RECORD_INTERVAL_MS } == true
+        when (HealWatchdogPlan.ensureAction(residency, surface != null, attemptThrottled, degradedThrottled)) {
+            WatchdogEnsureAction.NONE -> {
+                if (residency is WatchdogResidency.Resident && residency.pid != lastWatchdogResidentPid) {
+                    lastWatchdogResidentPid = residency.pid
+                    recordHeal("heal_watchdog_running", "watchdog_pid=${residency.pid}")
+                }
+            }
+            WatchdogEnsureAction.DEPLOY -> deployWatchdog(checkNotNull(surface), now)
+            WatchdogEnsureAction.DEGRADED_ABSENT -> {
+                lastWatchdogDegradedMs = now
+                recordHeal("heal_watchdog_absent", "surface=none")
+            }
+            WatchdogEnsureAction.DEGRADED_UNCONFIRMED -> {
+                lastWatchdogDegradedMs = now
+                recordHeal("heal_watchdog_unconfirmed", "surface=none")
+            }
+        }
+        return watchdogResidency.wireName
+    }
+
+    /** Probes watchdog residency over [surface]; any failure reads as [WatchdogResidency.Unknown]. */
+    private suspend fun probeWatchdog(surface: WatchdogSurface): WatchdogResidency {
+        val command = HealWatchdogPlan.probeCommand()
+        return try {
+            val output = when (surface) {
+                WatchdogSurface.SHIZUKU -> shizuku.executeShellCommandCapturing(
+                    arrayOf("sh", "-c", command), WATCHDOG_PROBE_TIMEOUT_MS,
+                ).takeIf { it.exitCode == 0 && !it.truncated }?.stdout
+                WatchdogSurface.CHANNEL -> channel.exec(command, WATCHDOG_PROBE_TIMEOUT_MS)
+                    .takeIf { it.exitCode == 0 && !it.truncated }?.stdout
+            }
+            output?.let { HealWatchdogPlan.parseProbe(it) } ?: WatchdogResidency.Unknown
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Watchdog probe failed: ${e.javaClass.simpleName}")
+            WatchdogResidency.Unknown
+        }
+    }
+
+    /** Runs the idempotent watchdog launch over [surface] and records the outcome. */
+    private suspend fun deployWatchdog(surface: WatchdogSurface, now: Long) {
         lastWatchdogAttemptMs = now
         val script = HealWatchdogPlan.script(
             SelfRestartPlan.restartScript(
@@ -202,16 +277,31 @@ internal class McpMaintenance(
             ),
             healAuthority,
         )
-        val result = channel.exec(HealWatchdogPlan.launchCommand(script), WATCHDOG_LAUNCH_TIMEOUT_MS)
-        val watchdog = if (result.exitCode == 0 && !result.truncated) {
-            HealWatchdogPlan.parseLaunch(result.stdout)
-        } else null
+        val command = HealWatchdogPlan.launchCommand(script)
+        val output = try {
+            when (surface) {
+                WatchdogSurface.SHIZUKU -> shizuku.executeShellCommandCapturing(
+                    arrayOf("sh", "-c", command), WATCHDOG_LAUNCH_TIMEOUT_MS,
+                ).takeIf { it.exitCode == 0 && !it.truncated }?.stdout
+                WatchdogSurface.CHANNEL -> channel.exec(command, WATCHDOG_LAUNCH_TIMEOUT_MS)
+                    .takeIf { it.exitCode == 0 && !it.truncated }?.stdout
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Watchdog launch failed: ${e.javaClass.simpleName}")
+            null
+        }
+        val watchdog = output?.let { HealWatchdogPlan.parseLaunch(it) }
         if (watchdog == null) {
-            Log.w(TAG, "heal_watchdog_launch_unclear rc=${result.exitCode}")
+            Log.w(TAG, "heal_watchdog_launch_unclear surface=$surface")
+            lastWatchdogDegradedMs = now
+            recordHeal("heal_watchdog_absent", "surface=${surface.name.lowercase()} deploy=unclear")
             return
         }
-        lastWatchdogEnsureMs = now
         val (started, pid) = watchdog
+        watchdogResidency = WatchdogResidency.Resident(pid)
+        lastWatchdogResidentPid = pid
         recordHeal(if (started) "heal_watchdog_started" else "heal_watchdog_running", "watchdog_pid=$pid")
     }
 
@@ -249,7 +339,7 @@ internal class McpMaintenance(
                         }
                     }
                 }
-                checkStep("watchdog") { ensureWatchdog(); "ok" }
+                val watchdog = checkStep("watchdog") { ensureWatchdog() }
                 val shizukuState = checkStep("shizuku") {
                     healShizuku()
                     when {
@@ -258,7 +348,7 @@ internal class McpMaintenance(
                         else -> "ready"
                     }
                 }
-                lastCheck = Check(System.currentTimeMillis(), accessibility, adb, shizukuState)
+                lastCheck = Check(System.currentTimeMillis(), accessibility, adb, shizukuState, watchdog)
                 Log.i(TAG, "Recovery check accessibility=$accessibility adb=$adb shizuku=$shizukuState")
             } finally {
                 recoveryCheck.unlock()
@@ -341,7 +431,7 @@ internal class McpMaintenance(
                 recordHeal("shizuku_adb_unavailable")
                 return
             }
-            checkStep("watchdog") { ensureWatchdog(); "ok" }
+            checkStep("watchdog") { ensureWatchdog() }
         }
 
         if (automaticHealingStopped || vdBusy() || pingShizukuBinder()) return
@@ -762,6 +852,9 @@ internal class McpMaintenance(
         private const val PREF_SELF_RESTART_HISTORY = "selfRestartHistory"
         private const val PREF_SELF_RESTART_PENDING_AT = "selfRestartPendingAt"
         private const val WATCHDOG_LAUNCH_TIMEOUT_MS = 10_000L
+        private const val WATCHDOG_PROBE_TIMEOUT_MS = 5_000L
+        private const val SURFACE_SHIZUKU = 1
+        private const val SURFACE_CHANNEL = 2
 
         /** The running instance, for the credential provider's layer-2 `selfRestart` call. */
         @Volatile internal var active: McpMaintenance? = null

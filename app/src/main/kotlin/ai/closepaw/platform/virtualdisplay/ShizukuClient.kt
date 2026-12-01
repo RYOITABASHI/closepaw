@@ -366,6 +366,11 @@ class ShizukuClient {
         return shellExecutor.execute(command, quiet = true)
     }
 
+    /** [executeShellCommand] with bounded stdout capture, for commands whose output is parsed. */
+    fun executeShellCommandCapturing(command: Array<String>, timeoutMs: Long): ShizukuShellResult {
+        return shellExecutor.executeCapturing(command, timeoutMs)
+    }
+
     // ── Proxy Lifecycle ──────────────────────────────────────────
 
     /**
