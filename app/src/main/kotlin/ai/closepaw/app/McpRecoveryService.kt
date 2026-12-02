@@ -26,7 +26,19 @@ class McpRecoveryReceiver : BroadcastReceiver() {
         if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED &&
             action != Intent.ACTION_USER_UNLOCKED) return
         val app = context.applicationContext
-        if (McpRecoveryService.ensureStarted(app, action, refresh = true)) return
+        // Design F2: USER_UNLOCKED is never consumed by a successful
+        // start issuance. ensureStarted returns true when the start was
+        // merely issued, but the resident service's runtime unlock
+        // receiver is registered in its onCreate and cannot observe the
+        // very broadcast that started it (a delivered broadcast is not
+        // redelivered) — returning here could skip the only residency
+        // sync this unlock ever triggers, leaving a BFU-born process
+        // without a connection manager indefinitely. For the unlock,
+        // issue the start and always run the fallback below as well;
+        // sync is idempotent, so the overlap is harmless.
+        val consumed = McpRecoveryService.ensureStarted(app, action, refresh = true) &&
+            action != Intent.ACTION_USER_UNLOCKED
+        if (consumed) return
 
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
@@ -78,6 +90,10 @@ class McpRecoveryService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        // Design F1: start the RPC residency layer's own periodic
+        // driver (idempotent; the application and the accessibility
+        // service start it too).
+        ai.closepaw.rpc.RpcResidency.ensureDriver(applicationContext)
         runCatching { registerReceiver(unlockReceiver, IntentFilter(Intent.ACTION_USER_UNLOCKED)) }
     }
 

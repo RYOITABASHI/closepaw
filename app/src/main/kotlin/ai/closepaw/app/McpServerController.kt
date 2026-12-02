@@ -160,6 +160,15 @@ internal object McpServerController {
             maintenance = it
             it.start()
         }
+        // Design F3 (second half): the residency sync at the top of this
+        // pass ran before McpMaintenance existed, so the unified
+        // STOP-ALL state may still have been unknown when the connection
+        // manager was born in this same pass. Re-sync now that
+        // maintenance exists: the state is evaluated, and the manager —
+        // its endpoint unchanged — keeps running and dials with the
+        // determined state. (The manager also re-evaluates per tick, so
+        // this is belt and braces for the birth pass itself.)
+        runCatching { ai.closepaw.rpc.RpcResidency.sync(app) }
         val backend = AgentServiceMcpBackend(app, channel)
         val brains = brainSessions ?: AgentServiceBrainSessions({ AgentService.instance }, backend, runStore)
             .also { brainSessions = it }

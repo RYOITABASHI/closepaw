@@ -17,6 +17,13 @@ import kotlinx.serialization.json.JsonPrimitive
 class ClosePawApplication : Application() {
     override fun onCreate() {
         super.onCreate()
+        // Design F1: start the RPC residency layer's own periodic
+        // driver from the process entry point (idempotent; both
+        // services start it too, and whichever runs first wins). The
+        // driver is what guarantees the RPC connection manager is
+        // created after any process birth — including a BFU birth
+        // whose event-driven triggers were all dropped.
+        ai.closepaw.rpc.RpcResidency.ensureDriver(applicationContext)
         CoroutineScope(Dispatchers.IO).launch {
             discardRetiredCodexCredential(applicationContext)
         }

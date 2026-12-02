@@ -130,6 +130,31 @@ internal class McpMaintenance(
         put("shizukuAlive", shizuku.isAvailable())
         put("accessibilityBound", AgentService.instance != null)
         put("adbConnected", channel.isConnected())
+        put("rpc", rpcStatus())
+    }
+
+    /**
+     * The RPC channel's own snapshot, exposed in the recovery status
+     * (design F6) so the channel's state — including "manager never
+     * created" — is readable over this independent MCP leg precisely
+     * while the RPC channel itself is down. A missing manager is
+     * reported as absent, not as an error; the snapshot's fields are
+     * the connection manager's own published values, unmodified.
+     */
+    private fun rpcStatus() = buildJsonObject {
+        val transport = ai.closepaw.rpc.RpcResidency.transport()
+        if (transport == null) {
+            put("present", false)
+            return@buildJsonObject
+        }
+        val snap = transport.snapshot.value
+        put("present", true)
+        put("state", snap.state.name)
+        put("connectionEpoch", snap.connectionEpoch?.let(::JsonPrimitive) ?: JsonNull)
+        put("connected", snap.state == ai.closepaw.rpc.RpcState.ACTIVE)
+        put("stopAllActive", snap.stopAllActive)
+        put("credentialState", snap.credentialState.name)
+        put("lastDisconnectReason", snap.lastDisconnectReason?.let(::JsonPrimitive) ?: JsonNull)
     }
 
     private fun recordHeal(detail: String, evidence: String? = null) {

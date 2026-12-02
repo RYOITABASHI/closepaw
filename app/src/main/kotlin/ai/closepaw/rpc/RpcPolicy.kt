@@ -70,6 +70,20 @@ internal fun rpcAuthFailureEvent(userUnlocked: Boolean, credentialState: RpcCred
         RpcLifecycleEvent.AUTH_FAILURE
     }
 
+/**
+ * Whether a live connection manager is missing its method runtime only
+ * because the enrolled identity was not readable when the manager was
+ * born (design F5). The runtime is keyed by device_id, so it can only be
+ * created once an identity reads; an endpoint that never changes must
+ * not strand a manager without its runtime, so residency completes it
+ * retroactively on a later sync pass when this holds.
+ */
+internal fun rpcRuntimeCompletionNeeded(
+    managerPresent: Boolean,
+    runtimePresent: Boolean,
+    identityPresent: Boolean,
+): Boolean = managerPresent && !runtimePresent && identityPresent
+
 /** Detects locked-to-unlocked transitions from per-tick lock samples. */
 internal class RpcUnlockTracker {
     private var unlocked = false
