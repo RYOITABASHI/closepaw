@@ -340,6 +340,10 @@ class AgentService : AccessibilityService() {
     override fun onCreate() {
         super.onCreate()
         serviceLifecycleOwner.onCreate()
+        // Design F1: start the RPC residency layer's own periodic
+        // driver (idempotent; the application and the recovery service
+        // start it too).
+        ai.closepaw.rpc.RpcResidency.ensureDriver(applicationContext)
         // Start listening even if Android creates the service but delays the bind callback.
         // onServiceConnected also syncs, so it can retry a failed early start.
         syncMcpListener()
@@ -354,7 +358,15 @@ class AgentService : AccessibilityService() {
                 while (true) {
                     kotlinx.coroutines.delay(McpRecoveryService.CHECK_INTERVAL_MS)
                     McpRecoveryService.ensureStarted(applicationContext, "accessibility_watchdog")
-                    if (!McpRecoveryService.resident) syncMcpAndCheck()
+                    // Design F4: no delegation condition. This watchdog
+                    // used to sync only while the resident service was
+                    // absent, assuming the resident service was driving
+                    // sync itself — but the resident flag is raised by a
+                    // mere start issuance, so a service that was started
+                    // yet never became resident could silence both
+                    // drivers at once. sync is idempotent; overlapping
+                    // drivers are safe, a missing one is not.
+                    syncMcpAndCheck()
                 }
             }
         }

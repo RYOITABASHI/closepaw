@@ -208,6 +208,16 @@ class RpcConnectionManager(
         }
         val activeNetwork = network
         val changed = oldNetwork != activeNetwork
+        // Design F3: re-evaluate the unified STOP-ALL state on every
+        // tick, immediately before it is consumed. A manager born in a
+        // single sync pass — residency sync ran before McpMaintenance
+        // existed, so the state was still unknown — would otherwise hold
+        // the fail-closed "unknown = stopped" reading until some later
+        // sync pass happened by, and never dial. Once the state is
+        // determined this is a volatile read, so it costs nothing per
+        // tick; the determination itself (folding the app-side latch)
+        // is idempotent.
+        RpcStopAllSignal.evaluateFromApp()
         applyStopAll()
         if (activeNetwork == null && (changed || lifecycle.state == RpcState.CONNECTING)) {
             closeSocket("network_lost")

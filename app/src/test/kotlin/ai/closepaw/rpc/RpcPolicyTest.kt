@@ -115,6 +115,56 @@ class RpcPolicyTest {
         assertEquals(RpcState.AUTH_BLOCKED, machine.state)
     }
 
+    @Test fun stopAllUnknownTrapEscape() {
+        // Design regression (i) / F3: a manager born while the unified
+        // STOP-ALL state was still unknown (its birth sync pass ran
+        // before McpMaintenance existed) is held by the fail-closed
+        // reading: STOP_ALL suspends it and it must not dial. Once the
+        // state is determined clear — which the manager now re-evaluates
+        // itself on every tick — RESUME returns it to WAIT_NETWORK and
+        // the ordinary dial path proceeds in the same tick, with no
+        // second sync pass and no process restart.
+        val machine = RpcLifecycle()
+        machine.move(RpcLifecycleEvent.ENABLE)
+        machine.move(RpcLifecycleEvent.NETWORK_READY)
+        assertEquals(RpcState.CONNECTING, machine.state)
+        machine.move(RpcLifecycleEvent.STOP_ALL)
+        assertEquals(RpcState.SUSPENDED, machine.state)
+        machine.move(RpcLifecycleEvent.NETWORK_READY)
+        assertEquals(RpcState.SUSPENDED, machine.state)
+        machine.move(RpcLifecycleEvent.RESUME)
+        assertEquals(RpcState.WAIT_NETWORK, machine.state)
+        machine.move(RpcLifecycleEvent.NETWORK_READY)
+        assertEquals(RpcState.CONNECTING, machine.state)
+        machine.move(RpcLifecycleEvent.WELCOME)
+        assertEquals(RpcState.ACTIVE, machine.state)
+    }
+
+    @Test fun explicitRetryCannotCreateAManager() {
+        // Design regression (ii): the unlock poke (EXPLICIT_RETRY) only
+        // un-parks an existing manager. A lifecycle whose manager was
+        // never created stays DISABLED under the poke — creation is the
+        // residency sync's job, which is why F1 gives that sync its own
+        // driver instead of relying on pokes.
+        val machine = RpcLifecycle()
+        machine.move(RpcLifecycleEvent.EXPLICIT_RETRY)
+        assertEquals(RpcState.DISABLED, machine.state)
+    }
+
+    @Test fun runtimeCompletionPredicate() {
+        // Design regression (iii) / F5: the method runtime is completed
+        // retroactively exactly when a manager exists without one and
+        // an enrolled identity has become readable.
+        assertTrue(rpcRuntimeCompletionNeeded(
+            managerPresent = true, runtimePresent = false, identityPresent = true))
+        assertFalse(rpcRuntimeCompletionNeeded(
+            managerPresent = true, runtimePresent = true, identityPresent = true))
+        assertFalse(rpcRuntimeCompletionNeeded(
+            managerPresent = true, runtimePresent = false, identityPresent = false))
+        assertFalse(rpcRuntimeCompletionNeeded(
+            managerPresent = false, runtimePresent = false, identityPresent = true))
+    }
+
     @Test fun timingBounds() {
         val upper: (Long) -> Long = { it }
         assertEquals(0L, RpcTiming.backoff(0, null) { 0 })

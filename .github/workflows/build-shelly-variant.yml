@@ -60,6 +60,7 @@ jobs:
           --tests 'ai.closepaw.rpc.RpcGateDispatcherTest'
           --tests 'ai.closepaw.rpc.RpcMethodsTest'
           --tests 'ai.closepaw.rpc.RpcPolicyTest'
+          --tests 'ai.closepaw.rpc.RpcResidencyDriverTest'
           --tests 'ai.closepaw.rpc.RpcStopAllJournalTest'
           --tests 'ai.closepaw.rpc.RpcStopAllSignalTest'
 

@@ -3,22 +3,96 @@ package ai.closepaw.rpc
 import android.content.Context
 import android.os.Process
 import android.os.UserManager
+import android.util.Log
 import java.io.File
 import java.security.MessageDigest
 import java.time.Instant
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 
 /** Process-scoped adapter driven by ClosePaw's existing recovery sync. */
 object RpcResidency {
+    private const val AUDIT_TAG = "ClosePawMcpAudit"
+
     private var manager: RpcConnectionManager? = null
     private var runtime: RpcChannelRuntime? = null
     private var activeEndpoint: RpcEndpoint? = null
     private val channelState = RpcRuntimeState()
 
+    private val driverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var driver: RpcResidencyDriver? = null
+
+    @Volatile
+    private var lastSelfCheckKey: String? = null
+
     @Synchronized
     fun transport(): RpcTransport? = manager
+
+    /**
+     * Starts the residency layer's own periodic driver (design F1), which
+     * re-evaluates [sync] every 30 seconds for the life of the process.
+     * Called from every process entry point (application onCreate, both
+     * services' onCreate); idempotent — the first call wins and the rest
+     * are no-ops. This removes the residency's dependence on triggers
+     * owned by other components: a BFU-born process whose unlock
+     * broadcast, foreground-service promotion or accessibility bind was
+     * dropped still gets a sync pass within one driver interval of any
+     * later state change, so the manager is created (and starts dialing)
+     * without any component having to remember to ask.
+     */
+    fun ensureDriver(context: Context) {
+        val app = context.applicationContext
+        val current = driver ?: synchronized(this) {
+            driver ?: RpcResidencyDriver { driverPass(app) }.also { driver = it }
+        }
+        current.ensureStarted(driverScope)
+    }
+
+    private fun driverPass(app: Context) {
+        runCatching { sync(app) }
+        runCatching { recordSelfCheck(app) }
+    }
+
+    /**
+     * Post-boot self-verification, device side (design 6.1/6.3): on each
+     * driver pass after the user is unlocked, D1 (manager exists), D2
+     * (connection ACTIVE) and D3 (credential state usable) are evaluated.
+     * Only transitions are written to the audit log — a persistent unmet
+     * state leaves exactly one line, and recovery leaves one more — so
+     * the failure is visible over the independent MCP leg (F6 exposes
+     * the same snapshot in the recovery status) without a line per pass.
+     * RPC disabled in settings is "not applicable", never unmet.
+     */
+    private fun recordSelfCheck(app: Context) {
+        if (app.getSystemService(UserManager::class.java)?.isUserUnlocked != true) return
+        if (!runCatching { RpcSettingsStore(app).isEnabled() }.getOrDefault(false)) return
+        val unmet = mutableListOf<String>()
+        val current = manager
+        if (current == null) {
+            unmet += "manager_absent"
+        } else {
+            val snap = current.snapshot.value
+            if (snap.state != RpcState.ACTIVE) unmet += "state=${snap.state.name}"
+            if (snap.credentialState == RpcCredentialState.UNAVAILABLE) unmet += "credential_unavailable"
+        }
+        val key = unmet.joinToString(",")
+        if (key == lastSelfCheckKey) return
+        val previous = lastSelfCheckKey
+        lastSelfCheckKey = key
+        if (unmet.isEmpty()) {
+            if (previous != null) {
+                Log.i(AUDIT_TAG, "rpc self-check recovered: residency ACTIVE with usable credentials")
+            }
+        } else {
+            Log.w(AUDIT_TAG, "rpc self-check unmet: $key")
+        }
+    }
 
     /**
      * Pokes the live connection manager (if any) to retry now. Driven by
@@ -60,7 +134,16 @@ object RpcResidency {
             store.endpoint()?.also { it.httpsUrl() }
         }.getOrNull()
 
-        if (endpoint == activeEndpoint) return
+        if (endpoint == activeEndpoint) {
+            // Design F5: an unchanged endpoint keeps the manager, but a
+            // runtime that could not be created at manager birth (the
+            // enrolled identity was not readable yet) is completed here
+            // instead of waiting for an endpoint change that may never
+            // come — without this, the connection would dial with no
+            // consumer for its inbound frames.
+            completeRuntime(app)
+            return
+        }
         runtime?.stop()
         runtime = null
         manager?.stop()
@@ -79,21 +162,41 @@ object RpcResidency {
         connection.start()
         manager = connection
         activeEndpoint = endpoint
+        startRuntime(app, connection, provider)
+    }
 
-        // The method runtime exists only with an enrolled identity: the
-        // ledger and the dispatcher are keyed by device_id.
-        val identity = runCatching { provider.status().identity }.getOrNull()
-        if (identity != null) {
-            val channelRuntime = RpcChannelRuntime(
-                app, connection, AndroidRpcDevice(app), identity.deviceId, channelState,
-                credentialExpiresAt = {
-                    runCatching { provider.status().identity?.notAfterEpochMs }
-                        .getOrNull()?.let(Instant::ofEpochMilli)
-                },
+    /**
+     * Creates the method runtime for [connection] if an enrolled identity
+     * is readable. The runtime exists only with an identity: the ledger
+     * and the dispatcher are keyed by device_id.
+     */
+    private fun startRuntime(app: Context, connection: RpcConnectionManager, provider: AndroidRpcCredentialProvider) {
+        if (runtime != null) return
+        val identity = runCatching { provider.status().identity }.getOrNull() ?: return
+        val channelRuntime = RpcChannelRuntime(
+            app, connection, AndroidRpcDevice(app), identity.deviceId, channelState,
+            credentialExpiresAt = {
+                runCatching { provider.status().identity?.notAfterEpochMs }
+                    .getOrNull()?.let(Instant::ofEpochMilli)
+            },
+        )
+        channelRuntime.start()
+        runtime = channelRuntime
+    }
+
+    /** Retroactively creates the runtime for the live manager (design F5). */
+    private fun completeRuntime(app: Context) {
+        val connection = manager ?: return
+        val endpoint = activeEndpoint ?: return
+        val provider = AndroidRpcCredentialProvider(RpcSettingsStore(app), endpoint)
+        val identityPresent = runCatching { provider.status().identity }.getOrNull() != null
+        if (!rpcRuntimeCompletionNeeded(
+                managerPresent = true,
+                runtimePresent = runtime != null,
+                identityPresent = identityPresent,
             )
-            channelRuntime.start()
-            runtime = channelRuntime
-        }
+        ) return
+        startRuntime(app, connection, provider)
     }
 
     /**
