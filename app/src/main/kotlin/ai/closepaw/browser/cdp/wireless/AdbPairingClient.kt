@@ -23,11 +23,38 @@ import org.bouncycastle.crypto.params.HKDFParameters
 
 data class PairingResult(val authorizedPubkeyBase64: String, val peerGuid: String?)
 
-class AdbPairingClient(
+/**
+ * The identity a pairing run presents to adbd. The pairing exchange itself is
+ * PSK-authenticated (the socket uses an ephemeral certificate, see
+ * [AdbPairingTls]); the public key returned here is what goes into the SPAKE2
+ * peer-info payload, and it is exactly the key adbd records in
+ * `/data/misc/adb/adb_keys` when the pair succeeds. Pairing with the wrong
+ * identity therefore authorizes the wrong key — callers that pair on behalf
+ * of another component must supply that component's identity, not their own.
+ */
+internal interface PairingIdentity {
+    fun publicKey(): RSAPublicKey
+    fun androidPubkeyBase64(): String
+}
+
+private class KeyStorePairingIdentity(
     private val keyStore: AdbCryptoKeyStore,
+) : PairingIdentity {
+    override fun publicKey(): RSAPublicKey = keyStore.loadOrCreate().keyPair.public as RSAPublicKey
+    override fun androidPubkeyBase64(): String = keyStore.androidPubkeyBase64()
+}
+
+class AdbPairingClient internal constructor(
+    private val identity: PairingIdentity,
     private val deviceLabel: String = "ClosePaw",
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
+
+    constructor(
+        keyStore: AdbCryptoKeyStore,
+        deviceLabel: String = "ClosePaw",
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    ) : this(KeyStorePairingIdentity(keyStore), deviceLabel, ioDispatcher)
 
     suspend fun pair(host: String, port: Int, psk: ByteArray, timeoutMs: Int = 10_000): PairingResult {
         require(psk.isNotEmpty()) { "psk must not be empty" }
@@ -35,7 +62,7 @@ class AdbPairingClient(
     }
 
     private fun runPair(host: String, port: Int, psk: ByteArray, timeoutMs: Int): PairingResult {
-        val material = keyStore.loadOrCreate()
+        val publicKey = identity.publicKey()
         val socket = AdbPairingTls.connect(host, port, timeoutMs)
         try {
             val exporter = TlsExporter.export(socket, EXPORTER_LABEL, null, EXPORTER_LENGTH)
@@ -52,7 +79,7 @@ class AdbPairingClient(
                 val keyMaterial = spake.processMessage(theirSpake.payload)
                 val secretKey = hkdfSha256(keyMaterial, HKDF_INFO, AES_KEY_BYTES)
 
-                val plainPeerInfo = buildPeerInfoPlaintext(material.keyPair.public as RSAPublicKey)
+                val plainPeerInfo = buildPeerInfoPlaintext(publicKey)
                 val ciphertext = aesGcmEncrypt(secretKey, counterIv(0), plainPeerInfo)
                 AdbPairingPacket.write(socket.outputStream, AdbPairingPacket.TYPE_PEER_INFO, ciphertext)
 
@@ -63,7 +90,7 @@ class AdbPairingClient(
                 val peerPlain = aesGcmDecrypt(secretKey, counterIv(0), peerInfoFrame.payload)
                 val peerGuid = parsePeerGuid(peerPlain)
 
-                return PairingResult(authorizedPubkeyBase64 = keyStore.androidPubkeyBase64(), peerGuid = peerGuid)
+                return PairingResult(authorizedPubkeyBase64 = identity.androidPubkeyBase64(), peerGuid = peerGuid)
             } finally {
                 runCatching { spake.destroy() }
             }

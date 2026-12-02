@@ -274,6 +274,49 @@ internal fun attemptsInLastHour(attempts: Iterable<Long>, nowMs: Long): Int =
     attempts.count { nowMs - it < ATTEMPT_WINDOW_MS }
 
 /**
+ * Budget and trigger shape for the automated local-ADB trust repair
+ * (re-pairing the shell channel's own identity through the Shizuku-mediated
+ * pairing service). Pairing rewrites adbd's trust store, so the budget is
+ * tighter than the other heals': at most [MAX_ATTEMPTS_PER_HOUR] attempts per
+ * hour and at least [MIN_ATTEMPT_INTERVAL_MS] between them. An attempt is
+ * only considered when the trust-loss signature can be present at all: the
+ * identity files exist (paired) yet the channel is disconnected, the user is
+ * unlocked (identity reads are credential-protected storage), Shizuku is
+ * ready (the pairing service and the authoritative trust check both ride its
+ * binder), and the maintenance pass is otherwise safe to heal. Confirming the
+ * signature itself (adb_keys lookup / TLS probe) happens inside the repair,
+ * so a pass that turns out not to be trust loss still costs one budget slot —
+ * that is deliberate: it bounds how often the pairing service can be probed.
+ */
+internal object AdbTrustRepairPlan {
+    const val MIN_ATTEMPT_INTERVAL_MS = 15 * 60_000L
+    const val MAX_ATTEMPTS_PER_HOUR = 2
+
+    /** Real-connection verification after a successful pair (hard condition: SPAKE2 success alone proves nothing). */
+    const val VERIFY_ATTEMPTS = 4
+    val VERIFY_DELAYS_MS = longArrayOf(1_000L, 2_000L, 4_000L)
+
+    fun shouldAttempt(
+        paired: Boolean,
+        connected: Boolean,
+        userUnlocked: Boolean,
+        shizukuReady: Boolean,
+        safeToHeal: Boolean,
+        stopped: Boolean,
+        attemptsInLastHour: Int,
+        msSinceLastAttempt: Long?,
+    ): Boolean =
+        paired &&
+            !connected &&
+            userUnlocked &&
+            shizukuReady &&
+            safeToHeal &&
+            !stopped &&
+            attemptsInLastHour < MAX_ATTEMPTS_PER_HOUR &&
+            (msSinceLastAttempt == null || msSinceLastAttempt >= MIN_ATTEMPT_INTERVAL_MS)
+}
+
+/**
  * Heal v2 H-3: last-resort self restart when the Shizuku server is alive but this process never
  * received its binder (the server only hands binders to apps started after it).
  */

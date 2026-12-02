@@ -23,6 +23,15 @@ import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
 
+/**
+ * State of the stored local-ADB identity. The distinction matters because a
+ * failed read must never be treated as absence: regenerating over a
+ * present-but-unreadable identity would orphan whatever trust adbd may still
+ * hold for the old key, and a fresh key alone restores nothing (only pairing
+ * registers trust). Generation is therefore reserved for the [ABSENT] state.
+ */
+internal enum class AdbIdentityState { ABSENT, LOADABLE, UNREADABLE }
+
 /** App-private RSA identity for the local wireless debugging daemon. */
 internal class AdbConnectionManager private constructor(
     private val storedKey: ByteArray,
@@ -49,19 +58,55 @@ internal class AdbConnectionManager private constructor(
         private const val DEVICE_NAME = "closepaw-spike"
         private val lock = Any()
 
+        /**
+         * Classifies the stored identity without modifying anything. Callers
+         * that only observe or repair (never provision) use this together with
+         * [loadExisting] so a failed read can never turn into a regeneration.
+         */
+        fun identityState(ctx: Context): AdbIdentityState = synchronized(lock) {
+            val dir = ctx.applicationContext.filesDir
+            loadWithState(File(dir, KEY_FILE), File(dir, CERT_FILE)).first
+        }
+
         /** Loads the stored identity, or generates and stores a new one. Call off the main thread. */
         fun create(ctx: Context): AdbConnectionManager = synchronized(lock) {
             WirelessAdbProviders.ensure() // registers the bundled BouncyCastle (+ Conscrypt) providers
             val dir = ctx.applicationContext.filesDir
             val keyFile = File(dir, KEY_FILE)
             val certFile = File(dir, CERT_FILE)
-            load(keyFile, certFile)?.let { (k, c) -> return AdbConnectionManager(k.encoded, c) }
-            check(!keyFile.exists()) { "Stored ADB identity could not be loaded" }
-            val (k, c) = generate()
-            // Cert first, key last so an interrupted initial write can be retried.
-            writeAtomic(certFile, c.encoded)
-            writeAtomic(keyFile, k.encoded)
-            AdbConnectionManager(k.encoded, c)
+            val (state, loaded) = loadWithState(keyFile, certFile)
+            when (state) {
+                AdbIdentityState.LOADABLE -> {
+                    val (k, c) = checkNotNull(loaded)
+                    AdbConnectionManager(k.encoded, c)
+                }
+                // Present but unreadable: fail loudly instead of regenerating
+                // over it (see AdbIdentityState).
+                AdbIdentityState.UNREADABLE ->
+                    throw IllegalStateException("Stored ADB identity could not be loaded")
+                AdbIdentityState.ABSENT -> {
+                    val (k, c) = generate()
+                    // Cert first, key last so an interrupted initial write can be retried.
+                    writeAtomic(certFile, c.encoded)
+                    writeAtomic(keyFile, k.encoded)
+                    AdbConnectionManager(k.encoded, c)
+                }
+            }
+        }
+
+        private fun loadWithState(
+            keyFile: File,
+            certFile: File,
+        ): Pair<AdbIdentityState, Pair<PrivateKey, Certificate>?> {
+            // The key file is written last during provisioning, so its absence
+            // means provisioning never completed and generation is safe.
+            if (!keyFile.isFile) return AdbIdentityState.ABSENT to null
+            val loaded = load(keyFile, certFile)
+            return if (loaded != null) {
+                AdbIdentityState.LOADABLE to loaded
+            } else {
+                AdbIdentityState.UNREADABLE to null
+            }
         }
 
         /** Loads the existing identity without provisioning or modifying files. */
