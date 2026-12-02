@@ -44,9 +44,12 @@ internal class AdbConnectionManager private constructor(
     }
 
     // libadb can destroy the key object when it disconnects. Give each connection its own copy.
-    override fun getPrivateKey(): PrivateKey = decodeKey(storedKey)
+    // Both accessors are widened from libadb's protected to public (the class itself is
+    // internal, so this stays module-scoped): the trust repair and its TLS probe need the
+    // stored identity to present it for pairing and diagnosis.
+    public override fun getPrivateKey(): PrivateKey = decodeKey(storedKey)
 
-    override fun getCertificate(): Certificate = storedCert
+    public override fun getCertificate(): Certificate = storedCert
 
     override fun getDeviceName(): String = DEVICE_NAME
 
