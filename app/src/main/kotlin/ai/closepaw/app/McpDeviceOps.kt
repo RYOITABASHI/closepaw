@@ -47,6 +47,7 @@ internal fun Context.canWriteSecureSettings(): Boolean =
 internal class McpDeviceOps(private val app: Context, private val audit: (String) -> Unit) {
     fun call(name: String, args: JsonObject): JsonObject = when (name) {
         "secure_setting" -> secureSetting(args)
+        "stop_all" -> stopAll(args)
         "read_logcat" -> readLogcat(args)
         "capture_screen" -> {
             checkKeys(args)
@@ -57,6 +58,46 @@ internal class McpDeviceOps(private val app: Context, private val audit: (String
             getUiTree()
         }
         else -> error("Unknown typed operation")
+    }
+
+    /**
+     * Operator emergency brake: raises device-wide STOP-ALL through the same
+     * unified path as the overlay stop control ([AgentService.requestStopAll]),
+     * so the latch, the heal disarm and the session stops land together.
+     *
+     * Reachability is structural: this dispatcher is wired only into the
+     * token-authenticated external MCP server, and the in-app brain session
+     * tool set has no route here — a tainted run cannot fire it. There is no
+     * approval gate and no always-allow entry by design: STOP-ALL is the
+     * stopping of execution, not a permission to execute, and a brake that
+     * needs approval cannot fire unattended. Every firing is journaled
+     * on-device with its provenance (see RpcStopAllSignal).
+     */
+    private fun stopAll(args: JsonObject): JsonObject {
+        var reasonLength = 0
+        try {
+            checkKeys(args, "reason")
+            val reason = args.optionalString("reason")
+            reasonLength = reason?.length ?: 0
+            if (reasonLength > MAX_STOP_ALL_REASON_CHARS) {
+                fail("invalid_params", "reason must be at most $MAX_STOP_ALL_REASON_CHARS characters")
+            }
+            val alreadyRaised = ai.closepaw.rpc.RpcStopAllSignal.isRaised()
+            if (!alreadyRaised) {
+                val service = AgentService.instance
+                    ?: fail("accessibility_not_bound", "Accessibility service is not bound")
+                service.requestStopAll(ai.closepaw.rpc.RpcStopAllSource.MCP_OP)
+            }
+            return buildJsonObject {
+                put("stopAllActive", true)
+                put("source", ai.closepaw.rpc.RpcStopAllSource.MCP_OP.wire)
+                put("alreadyRaised", alreadyRaised)
+            }
+        } finally {
+            // The reason is an audit note only; as with secure_setting values,
+            // only its length is ever recorded, never its content.
+            audit("mcp stop_all source=mcp_op reasonLength=$reasonLength")
+        }
     }
 
     internal fun enableWirelessDebugging() = setWirelessDebugging(true)
@@ -288,4 +329,8 @@ internal class McpDeviceOps(private val app: Context, private val audit: (String
     }
 
     private fun fail(code: String, message: String): Nothing = throw McpTypedOpError(code, message)
+
+    private companion object {
+        const val MAX_STOP_ALL_REASON_CHARS = 200
+    }
 }

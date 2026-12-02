@@ -53,12 +53,15 @@ jobs:
           --tests 'ai.closepaw.mcp.BrainSessionPolicyTest'
           --tests 'ai.closepaw.mcp.BrainTranscriptTest'
           --tests 'ai.closepaw.mcp.McpSessionToolsTest'
+          --tests 'ai.closepaw.mcp.McpStopAllOpTest'
           --tests 'ai.closepaw.session.SessionServicesCleanupTest'
           --tests 'ai.closepaw.rpc.RpcCoreTest'
           --tests 'ai.closepaw.rpc.RpcDispatcherTest'
           --tests 'ai.closepaw.rpc.RpcGateDispatcherTest'
           --tests 'ai.closepaw.rpc.RpcMethodsTest'
           --tests 'ai.closepaw.rpc.RpcPolicyTest'
+          --tests 'ai.closepaw.rpc.RpcStopAllJournalTest'
+          --tests 'ai.closepaw.rpc.RpcStopAllSignalTest'
 
   build:
     runs-on: ubuntu-latest

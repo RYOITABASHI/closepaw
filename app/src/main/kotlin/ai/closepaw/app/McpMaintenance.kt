@@ -78,8 +78,12 @@ internal class McpMaintenance(
     @Volatile internal var automaticHealingStopped = false
         private set
 
-    fun stopAutomaticHealing() {
+    fun stopAutomaticHealing(source: ai.closepaw.rpc.RpcStopAllSource? = null) {
         automaticHealingStopped = true
+        // A real STOP-ALL firing (not the teardown in stop()) leaves its
+        // provenance in the heal record, so the disarm can be traced to the
+        // path that raised it from inside the device as well.
+        if (source != null) recordHeal("stop_all_raised", "source=${source.wire}")
     }
 
     private data class Check(

@@ -1,9 +1,18 @@
 package ai.closepaw.rpc
 
 import ai.closepaw.app.McpMaintenance
+import java.time.Instant
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+
+/** Where a STOP-ALL firing came from. [wire] is the stable audit/event spelling. */
+enum class RpcStopAllSource(val wire: String, val defaultCaller: String) {
+    OVERLAY("overlay", "local_user"),
+    MCP_OP("mcp_op", "mcp_token"),
+    RPC_METHOD("rpc_method", "rpc_receiver"),
+    DEBUG_BROADCAST("debug_broadcast", "shell_debug"),
+}
 
 /**
  * The single authoritative STOP-ALL state for the RPC channel (integration).
@@ -32,16 +41,62 @@ object RpcStopAllSignal {
     @Volatile
     private var raised = false
 
+    /** Provenance of the firing that raised the latch; null until raised, never changes after. */
+    @Volatile
+    var raisedSource: RpcStopAllSource? = null
+        private set
+
+    /** True when the durable journal could not record the firing (no journal, or its write failed). */
+    @Volatile
+    var journalFailed: Boolean = false
+        private set
+
+    @Volatile
+    private var journal: RpcStopAllJournal? = null
+
+    @Volatile
+    private var processBoot: String = "unknown"
+
+    /**
+     * Install the durable STOP-ALL journal (installed by RpcResidency at process
+     * start, before any evaluation that can raise the latch). First install
+     * wins: the journal is a single-writer append log over one store.
+     */
+    @Synchronized
+    fun installJournal(journal: RpcStopAllJournal, processBoot: String) {
+        if (this.journal != null) return
+        this.journal = journal
+        this.processBoot = processBoot
+    }
+
     /**
      * Raise STOP-ALL. Called from the same place the app raises STOP-ALL
      * (AgentService.requestStopAll), alongside the maintenance heal disarm.
+     * The firing is journaled durably (with its provenance) inside the same
+     * monitor, before the transition becomes visible, so the record survives
+     * the process restart that later releases the latch.
      */
-    fun raise() {
+    fun raise(source: RpcStopAllSource = RpcStopAllSource.OVERLAY) {
+        val entry: RpcStopAllJournalEntry
         synchronized(this) {
             if (raised) return
             raised = true
+            raisedSource = source
+            entry = RpcStopAllJournalEntry(
+                occurredAt = Instant.now().toString(),
+                source = source.wire,
+                caller = source.defaultCaller,
+                processBoot = processBoot,
+                resultingState = "active",
+            )
         }
-        state.transition(true)
+        // The journal write and the transition run under the state's monitor —
+        // the same monitor the write gate snapshots under — so a gate decision
+        // can never observe the transition without the firing's record decided.
+        synchronized(state) {
+            journalFailed = journal?.append(entry) != true
+            state.transition(true)
+        }
         transitionsFlow.tryEmit(true)
     }
 

@@ -261,7 +261,11 @@ internal class RpcChannelRuntime(
             put("event_seq", eventSeq.incrementAndGet())
             put("occurred_at", clock.wallTime().toString())
             put("severity", "INFO")
-            putJsonObject("payload") { put("active", active) }
+            putJsonObject("payload") {
+                put("active", active)
+                RpcStopAllSignal.raisedSource?.let { put("source", it.wire) }
+                if (RpcStopAllSignal.journalFailed) put("journal_failed", true)
+            }
             putJsonObject("trace") {}
         }
         sendEnvelope(MessageType.EVENT, sessionId, epoch, body)

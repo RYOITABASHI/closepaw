@@ -534,7 +534,7 @@ class McpHandler(
                 }
             })
         }
-        private val TYPED_OP_NAMES = setOf("secure_setting", "read_logcat", "capture_screen", "get_ui_tree")
+        private val TYPED_OP_NAMES = setOf("secure_setting", "read_logcat", "capture_screen", "get_ui_tree", "stop_all")
 
         private val TYPED_OP_TOOLS = buildJsonArray {
             add(buildJsonObject {
@@ -631,6 +631,27 @@ class McpHandler(
                             put("description", "Optional package whose main process logs should be read.")
                             put("maxLength", 255)
                             put("pattern", "^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)*$")
+                        }
+                    }
+                    put("additionalProperties", false)
+                }
+            })
+            add(buildJsonObject {
+                put("name", "stop_all")
+                put(
+                    "description",
+                    "Raises device-wide STOP-ALL: stops all ClosePaw automation (self-healing, " +
+                        "brain sessions, RPC writes) until the app process restarts. Operator " +
+                        "emergency brake on this authenticated channel; fires immediately with " +
+                        "no approval prompt and is journaled on-device with its provenance.",
+                )
+                putJsonObject("inputSchema") {
+                    put("type", "object")
+                    putJsonObject("properties") {
+                        putJsonObject("reason") {
+                            put("type", "string")
+                            put("description", "Optional audit note. Recorded by length only; never used for any decision.")
+                            put("maxLength", 200)
                         }
                     }
                     put("additionalProperties", false)
