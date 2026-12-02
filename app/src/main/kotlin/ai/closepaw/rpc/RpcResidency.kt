@@ -1,7 +1,9 @@
 package ai.closepaw.rpc
 
 import android.content.Context
+import android.os.Process
 import android.os.UserManager
+import java.io.File
 import java.security.MessageDigest
 import java.time.Instant
 import kotlinx.serialization.json.JsonArray
@@ -31,11 +33,26 @@ object RpcResidency {
 
     @Synchronized
     fun sync(context: Context) {
+        val app = context.applicationContext
+        // Install the durable STOP-ALL journal before any evaluation that can
+        // raise the latch, so every firing in this process is recorded. The
+        // journal is a device-local audit artifact: it is installed whether or
+        // not the RPC endpoint is enabled.
+        RpcStopAllSignal.installJournal(
+            RpcStopAllJournal(
+                FileRpcLedgerStore(
+                    File(
+                        File(app.filesDir, "rpc").apply { mkdirs() },
+                        "stop_all_journal.json",
+                    ).toPath(),
+                ),
+            ),
+            processBoot = "pid=${Process.myPid()}",
+        )
         // The unified STOP-ALL state is evaluated even when the endpoint
         // does not change: RpcStopAllSignal is the write gate's authority,
         // and its app-side latch lives in McpMaintenance.
         RpcStopAllSignal.evaluateFromApp()
-        val app = context.applicationContext
         val endpoint = runCatching {
             if (app.getSystemService(UserManager::class.java)?.isUserUnlocked != true) return@runCatching null
             val store = RpcSettingsStore(app)

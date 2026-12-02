@@ -228,7 +228,7 @@ class AgentService : AccessibilityService() {
                         scope = serviceScope,
                         appPackage = OUR_PACKAGE,
                         logTag = TAG,
-                        onStop = ::requestStopAll,
+                        onStop = { requestStopAll() },
                         onTakeover = { submitOp(Op.Takeover) },
                         onResume = { submitOp(Op.Resume) },
                         onSupplement = { text -> submitOp(Op.Supplement(text)) },
@@ -957,9 +957,11 @@ class AgentService : AccessibilityService() {
         overlayController?.stateHolder?.onApprovalResolved(callId)
     }
 
-    private fun requestStopAll() {
-        McpMaintenance.active?.stopAutomaticHealing()
-        ai.closepaw.rpc.RpcStopAllSignal.raise()
+    internal fun requestStopAll(
+        source: ai.closepaw.rpc.RpcStopAllSource = ai.closepaw.rpc.RpcStopAllSource.OVERLAY,
+    ) {
+        McpMaintenance.active?.stopAutomaticHealing(source)
+        ai.closepaw.rpc.RpcStopAllSignal.raise(source)
         val brains = McpServerController.brainSessions
         val observed = session
         if (observed?.externalDriver == true) brains?.stopSession(observed)
