@@ -31,11 +31,14 @@ class RpcAdbSeparationTest {
 
     @Test
     fun `residency and dial machinery never reference the shell channel`() {
+        // Dependency direction only: serializing an adb status label from a
+        // snapshot the residency was handed (e.g. the local_adb_state field in
+        // RpcResidency's status JSON) is fine — reading the channel or the adb
+        // package from here is not.
         for (name in residencySources) {
             val text = sourceFile(name).readText()
             assertThat(text).doesNotContain("AdbShellChannel")
             assertThat(text).doesNotContain("ai.closepaw.adb")
-            assertThat(text).doesNotContain("local_adb_state")
         }
     }
 }
