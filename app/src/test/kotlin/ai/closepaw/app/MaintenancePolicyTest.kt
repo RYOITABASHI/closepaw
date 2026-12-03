@@ -641,4 +641,187 @@ class MaintenancePolicyTest {
         assertTrue(firstSeen.contains("\"from\":\"unobserved\""))
         assertTrue(firstSeen.contains("\"to\":{\"pid\":29968}"))
     }
+
+    // ---- Death witness W-3 (bundle B) ----
+
+    private val deathT0 = 1_796_089_515_000L // 2026-12-01 10:45:15 JST.
+
+    @Test fun deathRingEventRoundTripsThroughJsonl() {
+        val event = DeathRingEvent(
+            atMs = deathT0,
+            uptimeS = 123_456,
+            kind = DeathWitnessPlan.KIND_SETTING_ADB_WIFI,
+            detail = "1->0",
+        )
+        val line = DeathWitnessPlan.encodeEvent(event)
+        assertTrue(line.contains("\"at\":\"2026-12-01T10:45:15+09:00\""))
+        assertEquals(event, DeathWitnessPlan.decodeEvent(line))
+        val decoded = DeathWitnessPlan.decodeEvents("$line\nnot json\n\n$line")
+        assertEquals(listOf(event, event), decoded)
+        assertEquals(null, DeathWitnessPlan.decodeEvent("{\"kind\":\"x\"}"))
+        assertEquals(null, DeathWitnessPlan.decodeEvent(""))
+    }
+
+    @Test fun deathRingTrimKeepsNewestLinesWithinTheKeepBound() {
+        val line = "x".repeat(99) + "\n" // 100 bytes per line.
+        val bytes = line.repeat(2_000).toByteArray(Charsets.UTF_8) // 200_000 bytes > 128 KiB max.
+        val trimmed = DeathWitnessPlan.trimmedBytes(bytes)
+        // Aligned forward to a line boundary: 65_500 of the newest bytes survive as
+        // 655 whole lines, never a partial first line.
+        assertEquals(65_500, trimmed.size)
+        assertEquals(
+            655,
+            String(trimmed, Charsets.UTF_8).lineSequence().count { it.isNotEmpty() },
+        )
+        val small = "abc\n".toByteArray(Charsets.UTF_8)
+        assertTrue(small.contentEquals(DeathWitnessPlan.trimmedBytes(small)))
+    }
+
+    @Test fun deathSnapshotAssemblyFiltersRingTailToTheDeathWindow() {
+        val record = WitnessRecord(
+            server = WitnessObs.Seen(WitnessProcess(32085, 111_000)),
+            watchdog = WitnessObs.Seen(WitnessProcess(29803, 222_000)),
+            adbd = WitnessObs.Seen(29968),
+            observedAtMs = deathT0 - 30_000,
+        )
+        fun event(atMs: Long, kind: String) = DeathRingEvent(atMs, 0, kind, "")
+        val ring = listOf(
+            event(deathT0 - DeathWitnessPlan.RING_TAIL_WINDOW_MS - 1, "too_old"),
+            event(deathT0 - DeathWitnessPlan.RING_TAIL_WINDOW_MS, "window_edge"),
+            event(deathT0 - 60_000, DeathWitnessPlan.KIND_WIFI_LOST),
+            event(deathT0, DeathWitnessPlan.KIND_BINDER_DEAD),
+            event(deathT0 + 1_000, "after_death"),
+        )
+        val snapshot = DeathWitnessPlan.assemble(
+            detectedAtMs = deathT0,
+            detectedUptimeS = 999,
+            lastSeen = record,
+            settings = DeathSettings(adbWifiEnabled = "1", adbEnabled = "1"),
+            wifi = DeathWifiState(connected = false, transport = null, ssid = null, validated = null),
+            ring = ring,
+        )
+        assertEquals(
+            listOf("window_edge", DeathWitnessPlan.KIND_WIFI_LOST, DeathWitnessPlan.KIND_BINDER_DEAD),
+            snapshot.ringTail.map { it.kind },
+        )
+        assertEquals(WitnessObs.Seen(WitnessProcess(32085, 111_000)), snapshot.lastServer)
+        assertEquals(WitnessObs.Seen(29968), snapshot.lastAdbd)
+        assertTrue(snapshot.pendingHarvest)
+        assertEquals(null, snapshot.harvest)
+
+        // The 100-event cap keeps the newest events.
+        val many = (0 until 150).map { event(deathT0 - 150_000 + it * 1_000L, "e$it") }
+        val capped = DeathWitnessPlan.ringTail(many, deathT0)
+        assertEquals(DeathWitnessPlan.RING_TAIL_MAX_EVENTS, capped.size)
+        assertEquals("e149", capped.last().kind)
+    }
+
+    @Test fun deathSnapshotRoundTripsThroughJson() {
+        val snapshot = DeathWitnessPlan.assemble(
+            detectedAtMs = deathT0,
+            detectedUptimeS = 42,
+            lastSeen = WitnessRecord(
+                server = WitnessObs.Seen(WitnessProcess(1, 2)),
+                watchdog = WitnessObs.Absent,
+                adbd = WitnessObs.Unobserved,
+            ),
+            settings = DeathSettings(adbWifiEnabled = "0", adbEnabled = null),
+            wifi = DeathWifiState(connected = true, transport = "wifi", ssid = "home", validated = true),
+            ring = listOf(DeathRingEvent(deathT0 - 1_000, 41, DeathWitnessPlan.KIND_WIFI_LOST, "transport=wifi")),
+        )
+        assertEquals(snapshot, DeathWitnessPlan.decodeSnapshot(DeathWitnessPlan.encodeSnapshot(snapshot)))
+        val harvest = DeathHarvest(
+            harvestedAtMs = deathT0 + 60_000,
+            logcatLines = listOf("12-01 10:44:00.000  1000  1000 I adbd: restarting"),
+            server = WitnessObs.Seen(WitnessProcess(33000, 333_000)),
+            adbd = WitnessObs.Seen(WitnessProcess(30111, 444_000)),
+            serverCgroup = "0::/system/uid_0/pid_30111",
+            adbdCgroup = "0::/system/uid_0/pid_30111",
+            wifiRecLines = listOf("rec[0]: time=12-01 10:44:00 processed=Disconnect"),
+        )
+        val completed = DeathWitnessPlan.completeHarvest(snapshot, harvest)
+        assertFalse(completed.pendingHarvest)
+        assertEquals(completed, DeathWitnessPlan.decodeSnapshot(DeathWitnessPlan.encodeSnapshot(completed)))
+        assertEquals(null, DeathWitnessPlan.decodeSnapshot("not json"))
+        assertEquals(null, DeathWitnessPlan.decodeSnapshot(null))
+    }
+
+    @Test fun deathHarvestCommandAndParserCoverAllSections() {
+        val command = DeathWitnessPlan.buildHarvestCommand(deathT0)
+        assertTrue(command.contains("logcat -d -v threadtime -T \"12-01 10:40:15.000\""))
+        assertTrue(command.contains("dumpsys wifi"))
+        assertTrue(command.contains("grep '^0::'"))
+
+        val output = """
+            ===DEATH_LOGCAT===
+            12-01 10:44:00.000  1000  1000 I adbd: restarting in TCP mode
+            12-01 10:44:01.000  2000  2000 I ShizukuServer: starting
+            ===DEATH_IDENT===
+            srv=33000:333000 cg=0::/system/uid_0/pid_30111
+            adbd=30111:444000 cg=0::/system/uid_0/pid_30111
+            ===DEATH_WIFI===
+            rec[0]: time=12-01 09:00:00 processed=OldEvent
+            rec[1]: time=12-01 10:44:30 processed=Disconnect
+            rec[2]: time=12-01 10:59:59 processed=Reconnect
+            rec[3]: no timestamp here
+        """.trimIndent()
+        val harvest = DeathWitnessPlan.parseHarvest(output, deathT0, deathT0 + 120_000)
+        assertEquals(
+            DeathHarvest(
+                harvestedAtMs = deathT0 + 120_000,
+                logcatLines = listOf(
+                    "12-01 10:44:00.000  1000  1000 I adbd: restarting in TCP mode",
+                    "12-01 10:44:01.000  2000  2000 I ShizukuServer: starting",
+                ),
+                server = WitnessObs.Seen(WitnessProcess(33000, 333_000)),
+                adbd = WitnessObs.Seen(WitnessProcess(30111, 444_000)),
+                serverCgroup = "0::/system/uid_0/pid_30111",
+                adbdCgroup = "0::/system/uid_0/pid_30111",
+                // 09:00 is outside death ±15 min; the unstamped line is kept, bounded.
+                wifiRecLines = listOf(
+                    "rec[1]: time=12-01 10:44:30 processed=Disconnect",
+                    "rec[2]: time=12-01 10:59:59 processed=Reconnect",
+                    "rec[3]: no timestamp here",
+                ),
+            ),
+            harvest,
+        )
+        // Absent processes parse as absent, not as fabricated identities.
+        val absent = DeathWitnessPlan.parseHarvest(
+            "===DEATH_IDENT===\nsrv=: cg=\nadbd=: cg=\n===DEATH_WIFI===\n",
+            deathT0, deathT0,
+        )
+        assertEquals(WitnessObs.Absent, absent?.server)
+        assertEquals(WitnessObs.Absent, absent?.adbd)
+        assertEquals(null, absent?.serverCgroup)
+        assertEquals(null, DeathWitnessPlan.parseHarvest("no sections at all", deathT0, deathT0))
+    }
+
+    @Test fun deathSnapshotRetentionKeepsTheNewestThree() {
+        val names = listOf(
+            "snapshot-1000.json", "snapshot-4000.json", "snapshot-2000.json",
+            "snapshot-5000.json", "snapshot-3000.json", "events.jsonl", "snapshot-x.json",
+        )
+        assertEquals(
+            listOf("snapshot-2000.json", "snapshot-1000.json"),
+            DeathWitnessPlan.snapshotsToDelete(names),
+        )
+        assertEquals(emptyList<String>(), DeathWitnessPlan.snapshotsToDelete(names.take(3)))
+        assertEquals("snapshot-1796089515000.json", DeathWitnessPlan.snapshotFileName(deathT0))
+        assertEquals(deathT0, DeathWitnessPlan.parseSnapshotFileName("snapshot-1796089515000.json"))
+        assertEquals(null, DeathWitnessPlan.parseSnapshotFileName("events.jsonl"))
+    }
+
+    @Test fun deathStageCommandDecodesBase64IntoTheStageDir() {
+        val command = DeathWitnessPlan.buildStageCommand("eyJhIjoxfQ==", deathT0)
+        assertEquals(
+            "mkdir -p /data/local/tmp/closepaw-death-witness && " +
+                "printf %s 'eyJhIjoxfQ==' | base64 -d > " +
+                "/data/local/tmp/closepaw-death-witness/snapshot-1796089515000.json",
+            command,
+        )
+        assertThrows(IllegalArgumentException::class.java) {
+            DeathWitnessPlan.buildStageCommand("bad;rm -rf", deathT0)
+        }
+    }
 }
