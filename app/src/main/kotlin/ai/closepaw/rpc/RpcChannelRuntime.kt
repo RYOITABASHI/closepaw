@@ -16,6 +16,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 
 /**
@@ -125,6 +127,9 @@ internal class RpcChannelRuntime(
         val worker = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope = worker
         worker.launch { refreshSnapshot() }
+        // Keeps the heartbeat's device fields current on an idle channel;
+        // without it they froze at the welcome-time reading.
+        worker.launch { RpcSnapshotRefresh.loop { refreshSnapshot() } }
         worker.launch {
             manager.negotiatedWelcome.collect { welcome ->
                 if (welcome == null) return@collect
@@ -245,11 +250,18 @@ internal class RpcChannelRuntime(
         deadlines.updateOffset(Duration.between(clock.wallTime(), server).toMillis())
     }
 
-    private suspend fun refreshSnapshot() {
-        val snap = runCatching { device.snapshot() }.getOrNull() ?: return
+    /**
+     * Serialized so a slow read that started earlier can never overwrite the
+     * result of one that started later (periodic, welcome and request-driven
+     * refreshes now overlap).
+     */
+    private suspend fun refreshSnapshot() = snapshotLock.withLock {
+        val snap = runCatching { device.snapshot() }.getOrNull() ?: return@withLock
         state.snapshot = snap
         safetyKnown = snap.safetyKnown
     }
+
+    private val snapshotLock = Mutex()
 
     private suspend fun emitStopAllChanged(active: Boolean) {
         val snap = manager.snapshot.value

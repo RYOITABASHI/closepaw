@@ -203,7 +203,9 @@ object RpcResidency {
      * Heartbeat extension fields (design 4.3): executor state, queue depth,
      * last completed request, local ADB summary, capabilities digest. Read
      * by the connection manager under its own lock; everything here is a
-     * cheap volatile read — the runtime keeps [channelState] fresh.
+     * cheap volatile read — the runtime keeps [channelState] fresh
+     * (re-read every [RpcSnapshotRefresh.INTERVAL_MS], plus on welcome and
+     * around requests).
      */
     private fun heartbeatFields(): Map<String, JsonElement> {
         val fields = mutableMapOf<String, JsonElement>()
