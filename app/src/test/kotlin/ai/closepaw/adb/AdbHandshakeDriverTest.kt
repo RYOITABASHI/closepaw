@@ -134,6 +134,38 @@ class AdbHandshakeDriverTest {
         assertThat(evidence).contains("probe_port=40229")
     }
 
+    @Test
+    fun `a short local alert after the chain was taken is not a certificate flight`() {
+        // A client-side failure after the key manager served the chain (e.g. the
+        // key cannot sign CertificateVerify) emits only a small alert record.
+        val trace = AdbHandshakeTrace(
+            rxBytes = 3000,
+            txBytes = 400,
+            certificateRequested = true,
+            certificateFlightBytes = 24,
+            emptyCertificateFlight = false,
+            certificateDerBytes = 800,
+            rxBeforeChainServed = 3000,
+        )
+        assertThat(trace.certificateOnWire).isFalse()
+    }
+
+    @Test
+    fun `a chain taken before any server bytes is not a certificate flight`() {
+        // A stack that loads the client chain eagerly would otherwise count the
+        // ClientHello as the certificate flight.
+        val trace = AdbHandshakeTrace(
+            rxBytes = 0,
+            txBytes = 2000,
+            certificateRequested = false,
+            certificateFlightBytes = 2000,
+            emptyCertificateFlight = false,
+            certificateDerBytes = 800,
+            rxBeforeChainServed = 0,
+        )
+        assertThat(trace.certificateOnWire).isFalse()
+    }
+
     // --- harness ---
 
     private fun probeAgainst(verdict: Verdict): AdbProbeResult {

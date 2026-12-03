@@ -41,8 +41,20 @@ internal data class AdbHandshakeTrace(
     val certificateRequested: Boolean,
     val certificateFlightBytes: Long,
     val emptyCertificateFlight: Boolean,
+    val certificateDerBytes: Int = 0,
+    val rxBeforeChainServed: Long = 0,
 ) {
-    val certificateOnWire: Boolean get() = certificateFlightBytes > 0
+    /**
+     * The flight carrying our certificate left this process: the chain was
+     * taken only after server bytes arrived (i.e. in answer to its
+     * CertificateRequest, never eagerly before the ClientHello), and the
+     * successfully wrapped bytes since then are at least the certificate's
+     * own DER size. A Certificate message must carry the DER, so a short
+     * locally raised alert can never pass for a certificate flight.
+     */
+    val certificateOnWire: Boolean
+        get() = rxBeforeChainServed > 0 && certificateDerBytes > 0 &&
+            certificateFlightBytes >= certificateDerBytes
 
     fun auditFields(): String =
         "probe_rx=$rxBytes probe_tx=$txBytes " +
@@ -102,7 +114,7 @@ internal object AdbHandshakeDriver {
         try {
             socket.soTimeout = timeoutMs
             val engine = context.createSSLEngine(host, port).apply { useClientMode = true }
-            wire.handshake(engine)
+            wire.handshake(engine, timeoutMs)
             completed = true
             socket.soTimeout = postHandshakeReadMs
             try {
@@ -139,6 +151,7 @@ internal object AdbHandshakeDriver {
         private var tx = 0L
         private var certFlight = 0L
         private var emptyFlight = false
+        private var rxAtServe = -1L
         private var netIn: ByteBuffer = ByteBuffer.allocate(0)
         private var appIn: ByteBuffer = ByteBuffer.allocate(0)
         private val empty: ByteBuffer = ByteBuffer.allocate(0)
@@ -149,15 +162,27 @@ internal object AdbHandshakeDriver {
             certificateRequested = keyManager.aliasRequested,
             certificateFlightBytes = certFlight,
             emptyCertificateFlight = emptyFlight,
+            certificateDerBytes = keyManager.certificateDerBytes,
+            rxBeforeChainServed = maxOf(rxAtServe, 0L),
         )
 
-        fun handshake(engine: SSLEngine) {
+        /** Remembers how much the server had sent when our chain was first taken. */
+        private fun noteServe() {
+            if (rxAtServe < 0 && keyManager.chainServed) rxAtServe = rx
+        }
+
+        fun handshake(engine: SSLEngine, deadlineMs: Int) {
             val session = engine.session
             netIn = ByteBuffer.allocate(session.packetBufferSize).also { it.flip() }
             appIn = ByteBuffer.allocate(session.applicationBufferSize)
             engine.beginHandshake()
             var status = engine.handshakeStatus
+            val deadline = System.nanoTime() + deadlineMs * 1_000_000L
             while (true) {
+                noteServe()
+                // Socket reads are bounded by soTimeout; this bounds a loop that
+                // makes no I/O progress (e.g. repeated zero-byte wraps).
+                if (System.nanoTime() > deadline) throw SocketTimeoutException("handshake made no progress in time")
                 status = when (status) {
                     SSLEngineResult.HandshakeStatus.NEED_WRAP -> wrapOnce(engine)
                     SSLEngineResult.HandshakeStatus.NEED_UNWRAP -> unwrapOnce(engine, eofIsHandshakeError = true)
@@ -191,6 +216,10 @@ internal object AdbHandshakeDriver {
                     continue
                 }
                 if (result.status == SSLEngineResult.Status.CLOSED) return true
+                if (result.status == SSLEngineResult.Status.BUFFER_OVERFLOW) {
+                    appIn = ByteBuffer.allocate(appIn.capacity() * 2)
+                    continue
+                }
                 // Post-handshake messages (e.g. NewSessionTicket) carry no app data;
                 // keep listening. Any app data means the peer is talking: alive.
                 if (result.bytesProduced() > 0) throw SocketTimeoutException("peer spoke")
@@ -201,21 +230,28 @@ internal object AdbHandshakeDriver {
         }
 
         private fun wrapOnce(engine: SSLEngine): SSLEngineResult.HandshakeStatus {
-            val chainTakenBefore = keyManager.chainServed
-            val out = ByteBuffer.allocate(engine.session.packetBufferSize)
-            val result = engine.wrap(empty, out)
+            noteServe()
+            var out = ByteBuffer.allocate(engine.session.packetBufferSize)
+            var result = engine.wrap(empty, out)
+            while (result.status == SSLEngineResult.Status.BUFFER_OVERFLOW) {
+                out = ByteBuffer.allocate(out.capacity() * 2)
+                result = engine.wrap(empty, out)
+            }
+            noteServe()
             out.flip()
             val n = out.remaining()
             if (n > 0) {
                 output.write(out.array(), 0, n)
                 output.flush()
                 tx += n
-                // Bytes produced once the stack has taken our chain carry the
-                // client certificate flight (TLS 1.3: Certificate,
-                // CertificateVerify, Finished; TLS 1.2: Certificate onward).
-                if (chainTakenBefore || keyManager.chainServed) {
+                // Successfully wrapped bytes produced once the stack has taken
+                // our chain carry the client certificate flight (TLS 1.3:
+                // Certificate, CertificateVerify, Finished). Bytes from a
+                // failing wrap (a locally raised alert) never count.
+                val ok = result.status == SSLEngineResult.Status.OK
+                if (ok && keyManager.chainServed) {
                     certFlight += n
-                } else if (keyManager.aliasRequested) {
+                } else if (ok && keyManager.aliasRequested) {
                     // Requested but answered without our chain: empty Certificate.
                     emptyFlight = true
                 }
@@ -238,6 +274,7 @@ internal object AdbHandshakeDriver {
                         if (!fill()) throw EOFException("peer closed the connection during the handshake")
                     }
                     SSLEngineResult.Status.CLOSED -> throw SSLException("peer closed the TLS session during the handshake")
+                    SSLEngineResult.Status.BUFFER_OVERFLOW -> appIn = ByteBuffer.allocate(appIn.capacity() * 2)
                     else -> return result.handshakeStatus
                 }
             }
@@ -276,6 +313,8 @@ internal object AdbHandshakeDriver {
     ) : X509ExtendedKeyManager() {
         private val chain = arrayOf(certificate)
 
+        val certificateDerBytes: Int = runCatching { certificate.encoded.size }.getOrDefault(0)
+
         @Volatile var aliasRequested: Boolean = false
             private set
 
@@ -311,10 +350,7 @@ internal object AdbHandshakeDriver {
             return chain
         }
 
-        override fun getPrivateKey(alias: String?): PrivateKey {
-            chainServed = true
-            return privateKey
-        }
+        override fun getPrivateKey(alias: String?): PrivateKey = privateKey
 
         private companion object {
             const val ALIAS = "closepaw-channel"
