@@ -48,14 +48,15 @@ internal class DeathWitnessStore(context: Context) {
         writeAtomically(eventsFile, String(trimmed, Charsets.UTF_8))
     }
 
-    /** Persists [snapshot] atomically, then enforces the newest-3 retention. */
+    /** Persists [snapshot] atomically, then enforces retention (deaths awaiting collection protected). */
     @Synchronized
     fun saveSnapshot(snapshot: DeathSnapshot) {
         try {
-            writeAtomically(
-                File(dir, DeathWitnessPlan.snapshotFileName(snapshot.detectedAtMs)),
-                DeathWitnessPlan.encodeSnapshot(snapshot),
-            )
+            val file = File(dir, DeathWitnessPlan.snapshotFileName(snapshot.detectedAtMs))
+            // Read-merge-write under the store lock: concurrent savers (binder-death listener,
+            // recovery pass) each hold their own read, and neither may undo the other.
+            val stored = if (file.isFile) DeathWitnessPlan.decodeSnapshot(file.readText()) else null
+            writeAtomically(file, DeathWitnessPlan.encodeSnapshot(DeathWitnessPlan.mergeSnapshot(stored, snapshot)))
             enforceRetention()
         } catch (e: Exception) {
             Log.w(TAG, "Death witness snapshot write failed: ${e.javaClass.simpleName}")
@@ -83,7 +84,17 @@ internal class DeathWitnessStore(context: Context) {
 
     private fun enforceRetention() {
         val names = dir.list()?.toList() ?: return
-        for (name in DeathWitnessPlan.snapshotsToDelete(names)) {
+        val entries = names.mapNotNull { name ->
+            val stamp = DeathWitnessPlan.parseSnapshotFileName(name) ?: return@mapNotNull null
+            val snapshot = try {
+                DeathWitnessPlan.decodeSnapshot(File(dir, name).readText())
+            } catch (e: Exception) {
+                null
+            }
+            // An unreadable file holds no evidence anyone can use: never protected.
+            DeathRetentionEntry(name, stamp, snapshot?.let(DeathWitnessPlan::awaitingCollection) ?: false)
+        }
+        for (name in DeathWitnessPlan.snapshotsToDelete(entries)) {
             try {
                 File(dir, name).delete()
             } catch (e: Exception) {

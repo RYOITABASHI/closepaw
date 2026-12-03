@@ -797,19 +797,157 @@ class MaintenancePolicyTest {
         assertEquals(null, DeathWitnessPlan.parseHarvest("no sections at all", deathT0, deathT0))
     }
 
-    @Test fun deathSnapshotRetentionKeepsTheNewestThree() {
-        val names = listOf(
-            "snapshot-1000.json", "snapshot-4000.json", "snapshot-2000.json",
-            "snapshot-5000.json", "snapshot-3000.json", "events.jsonl", "snapshot-x.json",
-        )
+    private fun retained(stamp: Long, protected: Boolean) =
+        DeathRetentionEntry(DeathWitnessPlan.snapshotFileName(stamp), stamp, protected)
+
+    @Test fun deathSnapshotRetentionKeepsTheNewestThreeWhenNothingIsProtected() {
+        val entries = listOf(1000L, 4000L, 2000L, 5000L, 3000L).map { retained(it, protected = false) }
         assertEquals(
-            listOf("snapshot-2000.json", "snapshot-1000.json"),
-            DeathWitnessPlan.snapshotsToDelete(names),
+            listOf("snapshot-1000.json", "snapshot-2000.json"),
+            DeathWitnessPlan.snapshotsToDelete(entries),
         )
-        assertEquals(emptyList<String>(), DeathWitnessPlan.snapshotsToDelete(names.take(3)))
+        assertEquals(emptyList<String>(), DeathWitnessPlan.snapshotsToDelete(entries.take(3)))
         assertEquals("snapshot-1796089515000.json", DeathWitnessPlan.snapshotFileName(deathT0))
         assertEquals(deathT0, DeathWitnessPlan.parseSnapshotFileName("snapshot-1796089515000.json"))
         assertEquals(null, DeathWitnessPlan.parseSnapshotFileName("events.jsonl"))
+        assertEquals(null, DeathWitnessPlan.parseSnapshotFileName("snapshot-x.json"))
+    }
+
+    /** The W-3 retention invariant (2026-12-04): insurance captures never evict an uncollected death. */
+    @Test fun insuranceSnapshotsCannotEvictAnUncollectedDeath() {
+        // The oldest file is a real death still awaiting collection; three newer insurance
+        // captures arrive (Shizuku stays down, one every ring window).
+        val death = retained(1000L, protected = true)
+        val insurance = listOf(2000L, 3000L, 4000L).map { retained(it, protected = false) }
+        val deleted = DeathWitnessPlan.snapshotsToDelete(listOf(death) + insurance)
+        assertEquals(listOf("snapshot-2000.json"), deleted)
+        assertFalse(death.fileName in deleted)
+        // Keep going: with every slot but the death's taken by insurance, each new
+        // insurance capture evicts insurance, never the death.
+        var stored = listOf(death) + insurance.drop(1)
+        for (stamp in 5000L..9000L step 1000L) {
+            stored = stored + retained(stamp, protected = false)
+            val gone = DeathWitnessPlan.snapshotsToDelete(stored)
+            assertFalse(death.fileName in gone)
+            stored = stored.filterNot { it.fileName in gone }
+            assertEquals(DeathWitnessPlan.SNAPSHOTS_KEPT, stored.size)
+        }
+        assertTrue(stored.contains(death))
+    }
+
+    @Test fun anInsuranceCaptureAtTheCapDeletesItselfRatherThanADeath() {
+        val deaths = listOf(1000L, 2000L, 3000L).map { retained(it, protected = true) }
+        val insurance = retained(4000L, protected = false)
+        assertEquals(listOf(insurance.fileName), DeathWitnessPlan.snapshotsToDelete(deaths + insurance))
+    }
+
+    @Test fun onlyDeathsBeyondTheCapEvictTheOldestDeath() {
+        val deaths = listOf(1000L, 2000L, 3000L, 4000L).map { retained(it, protected = true) }
+        assertEquals(listOf("snapshot-1000.json"), DeathWitnessPlan.snapshotsToDelete(deaths))
+    }
+
+    @Test fun awaitingCollectionMeansAnUnstagedBinderDeath() {
+        val base = DeathWitnessPlan.assemble(
+            detectedAtMs = deathT0, detectedUptimeS = 1,
+            lastSeen = WitnessRecord(WitnessObs.Absent, WitnessObs.Absent, WitnessObs.Absent),
+            settings = DeathSettings(null, null),
+            wifi = DeathWifiState(false, null, null, null),
+            ring = emptyList(),
+        )
+        assertEquals(DeathTrigger.BINDER_DEAD, base.trigger)
+        assertTrue(DeathWitnessPlan.awaitingCollection(base))
+        assertFalse(DeathWitnessPlan.awaitingCollection(base.copy(trigger = DeathTrigger.INSURANCE)))
+        assertFalse(DeathWitnessPlan.awaitingCollection(base.copy(stagedAtMs = deathT0 + 1)))
+        // Harvested but not staged: still protected, and queued for a stage retry.
+        val harvestedUnstaged = base.copy(pendingHarvest = false)
+        assertTrue(DeathWitnessPlan.awaitingCollection(harvestedUnstaged))
+        assertTrue(DeathWitnessPlan.awaitingStage(harvestedUnstaged))
+        assertFalse(DeathWitnessPlan.awaitingStage(base))
+        assertFalse(DeathWitnessPlan.awaitingStage(harvestedUnstaged.copy(stagedAtMs = deathT0 + 1)))
+    }
+
+    @Test fun triggerAndStageRoundTripAndLegacyFilesReadAsDeaths() {
+        val snapshot = DeathWitnessPlan.assemble(
+            detectedAtMs = deathT0, detectedUptimeS = 1,
+            lastSeen = WitnessRecord(WitnessObs.Absent, WitnessObs.Absent, WitnessObs.Absent),
+            settings = DeathSettings(null, null),
+            wifi = DeathWifiState(false, null, null, null),
+            ring = emptyList(),
+            trigger = DeathTrigger.INSURANCE,
+        ).copy(stagedAtMs = deathT0 + 5)
+        assertEquals(snapshot, DeathWitnessPlan.decodeSnapshot(DeathWitnessPlan.encodeSnapshot(snapshot)))
+        // A file written before triggers existed has neither field: fail-safe, a real uncollected death.
+        val legacy = DeathWitnessPlan.decodeSnapshot("""{"detectedAtMs":$deathT0,"pendingHarvest":false}""")
+        assertEquals(DeathTrigger.BINDER_DEAD, legacy?.trigger)
+        assertEquals(null, legacy?.stagedAtMs)
+        assertTrue(DeathWitnessPlan.awaitingCollection(checkNotNull(legacy)))
+    }
+
+    /** Review 2026-12-04: a stale save from the recovery pass must not undo a listener upgrade. */
+    @Test fun concurrentSavesNeverDowngradeADeathOrRevertAHarvest() {
+        val insurance = DeathWitnessPlan.assemble(
+            detectedAtMs = deathT0, detectedUptimeS = 1,
+            lastSeen = WitnessRecord(WitnessObs.Absent, WitnessObs.Absent, WitnessObs.Absent),
+            settings = DeathSettings(null, null),
+            wifi = DeathWifiState(false, null, null, null),
+            ring = emptyList(),
+            trigger = DeathTrigger.INSURANCE,
+        )
+        val harvest = DeathHarvest(
+            harvestedAtMs = deathT0 + 60_000, logcatLines = listOf("l"),
+            server = WitnessObs.Absent, adbd = WitnessObs.Absent,
+            serverCgroup = null, adbdCgroup = null, wifiRecLines = emptyList(),
+        )
+        // The pass read the insurance copy, harvested it; meanwhile the listener upgraded the file.
+        val upgradedOnDisk = insurance.copy(trigger = DeathTrigger.BINDER_DEAD)
+        val staleHarvestSave = DeathWitnessPlan.completeHarvest(insurance, harvest)
+        val merged = DeathWitnessPlan.mergeSnapshot(upgradedOnDisk, staleHarvestSave)
+        assertEquals(DeathTrigger.BINDER_DEAD, merged.trigger)
+        assertEquals(harvest, merged.harvest)
+        assertFalse(merged.pendingHarvest)
+        assertTrue(DeathWitnessPlan.awaitingCollection(merged))
+        // The pass then staged its (insurance) copy: the stage mark must not stick to the death.
+        val staleStageSave = staleHarvestSave.copy(stagedAtMs = deathT0 + 61_000)
+        val afterStage = DeathWitnessPlan.mergeSnapshot(merged, staleStageSave)
+        assertEquals(DeathTrigger.BINDER_DEAD, afterStage.trigger)
+        assertEquals(null, afterStage.stagedAtMs)
+        assertTrue(DeathWitnessPlan.awaitingStage(afterStage))
+        // Reverse order: the upgrade is saved from a stale pending copy over a harvested file.
+        val harvestedOnDisk = staleHarvestSave
+        val staleUpgrade = insurance.copy(trigger = DeathTrigger.BINDER_DEAD)
+        val merged2 = DeathWitnessPlan.mergeSnapshot(harvestedOnDisk, staleUpgrade)
+        assertEquals(DeathTrigger.BINDER_DEAD, merged2.trigger)
+        assertEquals(harvest, merged2.harvest)
+        assertFalse(merged2.pendingHarvest)
+        // Same trigger: a later stage mark is kept; a different death is never merged.
+        val stagedDeath = merged2.copy(stagedAtMs = deathT0 + 70_000)
+        assertEquals(deathT0 + 70_000, DeathWitnessPlan.mergeSnapshot(stagedDeath, merged2).stagedAtMs)
+        val other = staleUpgrade.copy(detectedAtMs = deathT0 + 1)
+        assertEquals(other, DeathWitnessPlan.mergeSnapshot(stagedDeath, other))
+    }
+
+    @Test fun captureDedupeUpgradesInsuranceToADeathButNeverTheReverse() {
+        val insurance = DeathWitnessPlan.assemble(
+            detectedAtMs = deathT0, detectedUptimeS = 1,
+            lastSeen = WitnessRecord(WitnessObs.Absent, WitnessObs.Absent, WitnessObs.Absent),
+            settings = DeathSettings(null, null),
+            wifi = DeathWifiState(false, null, null, null),
+            ring = emptyList(),
+            trigger = DeathTrigger.INSURANCE,
+        )
+        val window = 60_000L
+        assertEquals(DeathCaptureAction.CAPTURE, DeathWitnessPlan.captureAction(null, deathT0, DeathTrigger.INSURANCE, window))
+        assertEquals(DeathCaptureAction.UPGRADE_TO_DEATH,
+            DeathWitnessPlan.captureAction(insurance, deathT0 + 1_000, DeathTrigger.BINDER_DEAD, window))
+        assertEquals(DeathCaptureAction.SKIP,
+            DeathWitnessPlan.captureAction(insurance, deathT0 + 1_000, DeathTrigger.INSURANCE, window))
+        val death = insurance.copy(trigger = DeathTrigger.BINDER_DEAD)
+        assertEquals(DeathCaptureAction.SKIP,
+            DeathWitnessPlan.captureAction(death, deathT0 + 1_000, DeathTrigger.INSURANCE, window))
+        assertEquals(DeathCaptureAction.SKIP,
+            DeathWitnessPlan.captureAction(death, deathT0 + 1_000, DeathTrigger.BINDER_DEAD, window))
+        assertEquals(DeathCaptureAction.CAPTURE,
+            DeathWitnessPlan.captureAction(death, deathT0 + window, DeathTrigger.BINDER_DEAD, window))
     }
 
     @Test fun deathStageCommandDecodesBase64IntoTheStageDir() {
@@ -817,6 +955,8 @@ class MaintenancePolicyTest {
         assertEquals(
             "mkdir -p /data/local/tmp/closepaw-death-witness && " +
                 "printf %s 'eyJhIjoxfQ==' | base64 -d > " +
+                "/data/local/tmp/closepaw-death-witness/snapshot-1796089515000.json.tmp && " +
+                "mv -f /data/local/tmp/closepaw-death-witness/snapshot-1796089515000.json.tmp " +
                 "/data/local/tmp/closepaw-death-witness/snapshot-1796089515000.json",
             command,
         )

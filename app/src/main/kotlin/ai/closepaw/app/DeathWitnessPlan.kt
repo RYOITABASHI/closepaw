@@ -48,6 +48,28 @@ internal data class DeathHarvest(
     val wifiRecLines: List<String>,
 )
 
+/**
+ * What captured a snapshot. [BINDER_DEAD] is the binder-death listener — an actual server
+ * death. [INSURANCE] is the recovery-pass fallback (binder found dead with no snapshot in the
+ * ring window): it may be a death the listener missed, or just a server that was never up.
+ */
+internal enum class DeathTrigger(val wire: String) {
+    BINDER_DEAD("binder_dead"),
+    INSURANCE("insurance"),
+    ;
+
+    companion object {
+        /** Unknown or missing (pre-trigger files) read as a real death: the fail-safe side. */
+        fun fromWire(value: String?): DeathTrigger = entries.firstOrNull { it.wire == value } ?: BINDER_DEAD
+    }
+}
+
+/** How a new capture relates to the newest stored snapshot (dedupe window). */
+internal enum class DeathCaptureAction { CAPTURE, SKIP, UPGRADE_TO_DEATH }
+
+/** One stored snapshot file as retention sees it. */
+internal data class DeathRetentionEntry(val fileName: String, val detectedAtMs: Long, val protected: Boolean)
+
 /** A death snapshot: assembled at detection, completed by the post-recovery harvest. */
 internal data class DeathSnapshot(
     val detectedAtMs: Long,
@@ -60,6 +82,9 @@ internal data class DeathSnapshot(
     val ringTail: List<DeathRingEvent>,
     val pendingHarvest: Boolean,
     val harvest: DeathHarvest? = null,
+    val trigger: DeathTrigger = DeathTrigger.BINDER_DEAD,
+    /** When the completed snapshot was staged where the VM collects it; null until then. */
+    val stagedAtMs: Long? = null,
 )
 
 /**
@@ -164,6 +189,7 @@ internal object DeathWitnessPlan {
         settings: DeathSettings,
         wifi: DeathWifiState,
         ring: List<DeathRingEvent>,
+        trigger: DeathTrigger = DeathTrigger.BINDER_DEAD,
     ): DeathSnapshot = DeathSnapshot(
         detectedAtMs = detectedAtMs,
         detectedUptimeS = detectedUptimeS,
@@ -174,6 +200,7 @@ internal object DeathWitnessPlan {
         wifiNow = wifi,
         ringTail = ringTail(ring, detectedAtMs),
         pendingHarvest = true,
+        trigger = trigger,
     )
 
     fun completeHarvest(snapshot: DeathSnapshot, harvest: DeathHarvest): DeathSnapshot =
@@ -198,6 +225,8 @@ internal object DeathWitnessPlan {
         put("ringTail", kotlinx.serialization.json.JsonArray(snapshot.ringTail.map { Json.parseToJsonElement(encodeEvent(it)) }))
         put("pendingHarvest", snapshot.pendingHarvest)
         put("harvest", snapshot.harvest?.let { encodeHarvest(it) } ?: JsonNull)
+        put("trigger", snapshot.trigger.wire)
+        put("stagedAtMs", snapshot.stagedAtMs?.let(::JsonPrimitive) ?: JsonNull)
     }.toString()
 
     /** Decodes a stored snapshot; null when the text is not a snapshot object at all. */
@@ -233,6 +262,8 @@ internal object DeathWitnessPlan {
             ringTail = tail,
             pendingHarvest = root["pendingHarvest"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: true,
             harvest = (root["harvest"] as? JsonObject)?.let { decodeHarvest(it) },
+            trigger = DeathTrigger.fromWire(root["trigger"]?.jsonPrimitive?.contentOrNull),
+            stagedAtMs = root["stagedAtMs"]?.jsonPrimitive?.longOrNull,
         )
     }
 
@@ -270,11 +301,67 @@ internal object DeathWitnessPlan {
             .takeIf { name.startsWith("snapshot-") && name.endsWith(".json") }
             ?.toLongOrNull()
 
-    /** File names to delete so only the newest [SNAPSHOTS_KEPT] snapshots remain. */
-    fun snapshotsToDelete(fileNames: List<String>): List<String> {
-        val stamped = fileNames.mapNotNull { name -> parseSnapshotFileName(name)?.let { name to it } }
-        return stamped.sortedByDescending { it.second }
-            .drop(SNAPSHOTS_KEPT).map { it.first }
+    /**
+     * A snapshot of an actual server death that the VM has not been able to collect yet:
+     * captured by the binder-death listener and not yet staged. Retention never lets a
+     * snapshot that is not a death push one of these out.
+     */
+    fun awaitingCollection(snapshot: DeathSnapshot): Boolean =
+        snapshot.trigger == DeathTrigger.BINDER_DEAD && snapshot.stagedAtMs == null
+
+    /** Harvest done but the stage-out has not succeeded: retried on later passes. */
+    fun awaitingStage(snapshot: DeathSnapshot): Boolean = !snapshot.pendingHarvest && snapshot.stagedAtMs == null
+
+    /**
+     * File names to delete so at most [keep] snapshots remain. Deletion order: snapshots that
+     * are not protected (insurance captures, staged deaths, unreadable files), oldest first;
+     * only if protected snapshots alone exceed the cap, the oldest protected ones. So a
+     * non-death snapshot can never evict a death that is still awaiting collection.
+     */
+    fun snapshotsToDelete(entries: List<DeathRetentionEntry>, keep: Int = SNAPSHOTS_KEPT): List<String> {
+        val excess = entries.size - keep
+        if (excess <= 0) return emptyList()
+        return entries.sortedWith(compareBy<DeathRetentionEntry>({ it.protected }, { it.detectedAtMs }))
+            .take(excess).map { it.fileName }
+    }
+
+    /**
+     * Merge of an incoming save with the copy already stored for the same death. The
+     * binder-death listener and the recovery pass save the same snapshot from different
+     * coroutines, each from its own (possibly stale) read, so a save must never undo the
+     * other side's progress:
+     * - a death stays a death (an insurance copy cannot downgrade a listener upgrade);
+     * - a completed harvest is never reverted to pending;
+     * - the stage mark survives only if the staged content had the merged trigger — a copy
+     *   staged as insurance that is now known to be a death is staged again.
+     */
+    fun mergeSnapshot(stored: DeathSnapshot?, incoming: DeathSnapshot): DeathSnapshot {
+        if (stored == null || stored.detectedAtMs != incoming.detectedAtMs) return incoming
+        val trigger = if (stored.trigger == DeathTrigger.BINDER_DEAD || incoming.trigger == DeathTrigger.BINDER_DEAD) {
+            DeathTrigger.BINDER_DEAD
+        } else DeathTrigger.INSURANCE
+        val harvest = incoming.harvest ?: stored.harvest
+        val staged = listOfNotNull(
+            incoming.stagedAtMs?.takeIf { incoming.trigger == trigger },
+            stored.stagedAtMs?.takeIf { stored.trigger == trigger },
+        ).maxOrNull()
+        return incoming.copy(
+            trigger = trigger,
+            pendingHarvest = harvest == null && stored.pendingHarvest && incoming.pendingHarvest,
+            harvest = harvest,
+            stagedAtMs = staged,
+        )
+    }
+
+    /**
+     * Dedupe for a new capture against the newest stored snapshot: inside [windowMs] the
+     * capture is skipped, except that a binder-death capture upgrades an insurance snapshot
+     * of the same death, so the dedupe cannot leave a real death recorded as insurance.
+     */
+    fun captureAction(newest: DeathSnapshot?, nowMs: Long, trigger: DeathTrigger, windowMs: Long): DeathCaptureAction = when {
+        newest == null || nowMs - newest.detectedAtMs >= windowMs -> DeathCaptureAction.CAPTURE
+        trigger == DeathTrigger.BINDER_DEAD && newest.trigger == DeathTrigger.INSURANCE -> DeathCaptureAction.UPGRADE_TO_DEATH
+        else -> DeathCaptureAction.SKIP
     }
 
     // ---- Post-recovery harvest --------------------------------------------------
@@ -393,8 +480,11 @@ internal object DeathWitnessPlan {
      */
     fun buildStageCommand(base64Snapshot: String, detectedAtMs: Long): String {
         require(base64Snapshot.matches(Regex("[A-Za-z0-9+/=]+")))
-        return "mkdir -p $STAGE_DIR && printf %s '$base64Snapshot' | base64 -d > " +
-            "$STAGE_DIR/${snapshotFileName(detectedAtMs)}"
+        // Decoded into a temp file and renamed, so a failed decode never leaves a truncated
+        // snapshot where the VM collects it.
+        val target = "$STAGE_DIR/${snapshotFileName(detectedAtMs)}"
+        return "mkdir -p $STAGE_DIR && printf %s '$base64Snapshot' | base64 -d > $target.tmp && " +
+            "mv -f $target.tmp $target"
     }
 
     // ---- WitnessObs JSON (same shapes as IdentityWitnessPlan) -------------------
