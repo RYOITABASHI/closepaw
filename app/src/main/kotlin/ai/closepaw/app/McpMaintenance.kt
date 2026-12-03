@@ -1,6 +1,9 @@
 package ai.closepaw.app
 
 import ai.closepaw.adb.AdbShellChannel
+import ai.closepaw.browser.cdp.shizuku.ShizukuUserServiceProvider
+import ai.closepaw.browser.cdp.shizuku.UserServiceTransport
+import ai.closepaw.browser.cdp.wireless.AdbWirelessManager
 import ai.closepaw.mcp.ADB_WIFI_ENABLED
 import ai.closepaw.mcp.McpSettingsStore
 import ai.closepaw.platform.virtualdisplay.ShizukuClient
@@ -9,6 +12,7 @@ import ai.closepaw.platform.virtualdisplay.VirtualDisplayPlatform
 import android.content.Context
 import android.os.Process
 import android.os.SystemClock
+import android.os.UserManager
 import android.provider.Settings
 import android.util.Log
 import java.io.IOException
@@ -73,7 +77,29 @@ internal class McpMaintenance(
     private val witnessStore by lazy { IdentityWitnessStore(app) }
     private val shizukuAttempts = ArrayDeque<Long>()
     private val adbWifiAttempts = ArrayDeque<Long>()
+    private val adbTrustRepairAttempts = ArrayDeque<Long>()
     private val deviceOps = McpDeviceOps(app) { Log.i(TAG, it) }
+
+    /**
+     * Trust-repair stack, built lazily: constructing the provider does not
+     * bind anything, and the Shizuku user service is only obtained inside an
+     * actual repair attempt (the binder provider runs per binder call).
+     */
+    private val userServiceProvider by lazy { ShizukuUserServiceProvider(app) }
+    private val adbTrustRepair by lazy {
+        AdbTrustRepair(
+            app = app,
+            channel = channel,
+            wirelessManager = AdbWirelessManager(
+                binderProvider = {
+                    val transport = userServiceProvider.obtain() as? UserServiceTransport
+                        ?: error("UserServiceProvider returned non-UserServiceTransport")
+                    transport.binder
+                },
+            ),
+            record = { recordHeal(it) },
+        )
+    }
     // The shell watchdog consults this same lifetime latch through the local provider.
     @Volatile internal var automaticHealingStopped = false
         private set
@@ -413,10 +439,17 @@ internal class McpMaintenance(
                         else -> {
                             val enabling = healAdbWifi()
                             ensureRecentScan()
-                            if (channel.connectKnownPorts()) {
-                                recordHeal("adb_reconnected")
-                                "connected"
-                            } else if (enabling) "wireless_debugging_enabling" else "unavailable"
+                            when {
+                                channel.connectKnownPorts() -> {
+                                    recordHeal("adb_reconnected")
+                                    "connected"
+                                }
+                                // Known ports refuse us: if adbd has forgotten the
+                                // channel key, only re-pairing restores the channel.
+                                maybeRepairAdbTrust() -> "connected"
+                                enabling -> "wireless_debugging_enabling"
+                                else -> "unavailable"
+                            }
                         }
                     }
                 }
@@ -477,6 +510,41 @@ internal class McpMaintenance(
             }
             recordHeal("adb_wifi_enable_written")
             return true
+        } finally {
+            ShizukuHealGate.releaseHeal()
+        }
+    }
+
+    /**
+     * Attempts the local-ADB trust repair (re-pairing the channel identity)
+     * under the same discipline as the other heals: serialized by the heal
+     * gate, bounded by [AdbTrustRepairPlan]'s budget, and only while the pass
+     * is safe to heal. Returns true when the channel ends up connected.
+     * Shizuku readiness is required up front: the pairing service and the
+     * authoritative trust check both ride its binder. If Shizuku is down the
+     * repair simply waits for a later pass — the Shizuku heal later in this
+     * same pass may restore it — and no budget is consumed.
+     */
+    private suspend fun maybeRepairAdbTrust(): Boolean {
+        if (automaticHealingStopped || !ShizukuHealGate.tryClaimHeal()) return false
+        try {
+            val now = SystemClock.elapsedRealtime()
+            if (!AdbTrustRepairPlan.shouldAttempt(
+                    paired = channel.paired,
+                    connected = channel.isConnected(),
+                    userUnlocked = app.getSystemService(UserManager::class.java)?.isUserUnlocked == true,
+                    shizukuReady = pingShizukuBinder() && shizuku.hasPermission(),
+                    safeToHeal = activeRuns() == 0 && !vdBusy() &&
+                        !SelfRestartLatch.isEngaged(now) && McpSettingsStore(app).isEnabled() && !automaticHealingStopped,
+                    stopped = automaticHealingStopped,
+                    attemptsInLastHour = attemptsInLastHour(adbTrustRepairAttempts, now),
+                    msSinceLastAttempt = adbTrustRepairAttempts.lastOrNull()?.let { now - it },
+                )) return false
+            if (adbTrustRepairAttempts.size == AdbTrustRepairPlan.MAX_ATTEMPTS_PER_HOUR) {
+                adbTrustRepairAttempts.removeFirst()
+            }
+            adbTrustRepairAttempts.addLast(now)
+            return adbTrustRepair.run()
         } finally {
             ShizukuHealGate.releaseHeal()
         }
