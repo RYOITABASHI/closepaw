@@ -4,7 +4,7 @@ import java.io.EOFException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
-import java.net.Principal
+import java.security.Principal
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
