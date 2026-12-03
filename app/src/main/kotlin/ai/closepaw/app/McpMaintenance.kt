@@ -97,7 +97,7 @@ internal class McpMaintenance(
                     transport.binder
                 },
             ),
-            record = { recordHeal(it) },
+            recordEvent = { detail, evidence -> recordHeal(detail, evidence) },
         )
     }
     // The shell watchdog consults this same lifetime latch through the local provider.
