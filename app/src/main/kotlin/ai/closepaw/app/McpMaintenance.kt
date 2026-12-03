@@ -10,6 +10,14 @@ import ai.closepaw.platform.virtualdisplay.ShizukuClient
 import ai.closepaw.platform.virtualdisplay.ShizukuHealGate
 import ai.closepaw.platform.virtualdisplay.VirtualDisplayPlatform
 import android.content.Context
+import android.database.ContentObserver
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiInfo
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import android.os.UserManager
@@ -55,6 +63,8 @@ internal class McpMaintenance(
     @Volatile private var lastShizukuPing: ShizukuPingSample? = null
     private val shizukuBinderDeadListener = Shizuku.OnBinderDeadListener {
         lastShizukuPing = ShizukuPingSample(false, SystemClock.elapsedRealtime())
+        // Death witness W-3: the app process survives the death, so snapshot now.
+        scope.launch { onBinderDeadWitness() }
         checkRecovery()
     }
     /** Set while a live server is known but this process holds no binder (heal v2 H-2). */
@@ -72,9 +82,27 @@ internal class McpMaintenance(
         lastShizukuPing = ShizukuPingSample(true, SystemClock.elapsedRealtime())
         unreachableIdentity = null
         recordHeal("shizuku_binder_reacquired")
+        scope.launch {
+            appendRingEvent(DeathWitnessPlan.KIND_BINDER_ALIVE, "binder reacquired")
+        }
     }
     private val healPrefs by lazy { app.getSharedPreferences(HEAL_PREFS, Context.MODE_PRIVATE) }
     private val witnessStore by lazy { IdentityWitnessStore(app) }
+    private val deathWitnessStore by lazy { DeathWitnessStore(app) }
+
+    // Death witness W-3 observers: registered once from start(), removed in stop().
+    @Volatile private var deathWitnessRegistered = false
+    @Volatile private var lastAdbWifiSetting: String? = null
+    @Volatile private var lastAdbEnabledSetting: String? = null
+    private var deathSettingsObserver: ContentObserver? = null
+    private val wifiNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = recordNetworkEvent(network, wifi = true, available = true)
+        override fun onLost(network: Network) = recordNetworkEvent(network, wifi = true, available = false)
+    }
+    private val cellNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = recordNetworkEvent(network, wifi = false, available = true)
+        override fun onLost(network: Network) = recordNetworkEvent(network, wifi = false, available = false)
+    }
     private val shizukuAttempts = ArrayDeque<Long>()
     private val adbWifiAttempts = ArrayDeque<Long>()
     private val adbTrustRepairAttempts = ArrayDeque<Long>()
@@ -193,6 +221,7 @@ internal class McpMaintenance(
         stopAutomaticHealing()
         if (active === this) active = null
         try {
+            unregisterDeathWitnessObservers()
             shizuku.removeBinderDeadListener(shizukuBinderDeadListener)
             shizuku.removeBinderReceivedListener(shizukuBinderReceivedListener)
         } finally {
@@ -204,8 +233,281 @@ internal class McpMaintenance(
         active = this
         shizuku.addBinderDeadListener(shizukuBinderDeadListener)
         shizuku.addBinderReceivedListener(shizukuBinderReceivedListener)
+        registerDeathWitnessObservers()
         verifyPendingSelfRestart()
         checkRecovery()
+    }
+
+    // ---- Death witness W-3 (bundle B, 2026-12-03): observation only. Every entry
+    // point is wrapped so a witness failure can never fail or alter a heal pass. ----
+
+    private fun uptimeS(): Long = SystemClock.elapsedRealtime() / 1_000
+
+    private fun appendRingEvent(kind: String, detail: String) {
+        try {
+            deathWitnessStore.appendEvents(
+                listOf(DeathRingEvent(System.currentTimeMillis(), uptimeS(), kind, detail)),
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Death witness ring append failed: ${e.javaClass.simpleName}")
+        }
+    }
+
+    private fun recordNetworkEvent(network: Network, wifi: Boolean, available: Boolean) {
+        val kind = when {
+            wifi && available -> DeathWitnessPlan.KIND_WIFI_AVAILABLE
+            wifi -> DeathWitnessPlan.KIND_WIFI_LOST
+            available -> DeathWitnessPlan.KIND_CELL_AVAILABLE
+            else -> DeathWitnessPlan.KIND_CELL_LOST
+        }
+        var detail = if (wifi) "transport=wifi" else "transport=cellular"
+        if (available) {
+            try {
+                val caps = app.getSystemService(ConnectivityManager::class.java)
+                    ?.getNetworkCapabilities(network)
+                val ssid = (caps?.transportInfo as? WifiInfo)?.ssid
+                    ?.trim('"')?.takeIf { it.isNotEmpty() && it != "<unknown ssid>" }
+                detail += " validated=${caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)}" +
+                    " ssid=${ssid ?: "unavailable"}"
+            } catch (e: Exception) {
+                Log.w(TAG, "Death witness network detail failed: ${e.javaClass.simpleName}")
+            }
+        }
+        scope.launch { appendRingEvent(kind, detail) }
+    }
+
+    /** One-time registration of the ring's event sources (network + settings writes). */
+    private fun registerDeathWitnessObservers() {
+        if (deathWitnessRegistered) return
+        deathWitnessRegistered = true
+        try {
+            val cm = app.getSystemService(ConnectivityManager::class.java)
+            cm?.registerNetworkCallback(
+                NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(),
+                wifiNetworkCallback,
+            )
+            cm?.registerNetworkCallback(
+                NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR).build(),
+                cellNetworkCallback,
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Death witness network callback registration failed: ${e.javaClass.simpleName}")
+        }
+        try {
+            lastAdbWifiSetting = Settings.Global.getString(app.contentResolver, ADB_WIFI_ENABLED)
+            lastAdbEnabledSetting =
+                Settings.Global.getString(app.contentResolver, DeathWitnessPlan.ADB_ENABLED_KEY)
+            val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+                override fun onChange(selfChange: Boolean) = onDeathSettingChanged()
+            }
+            deathSettingsObserver = observer
+            app.contentResolver.registerContentObserver(
+                Settings.Global.getUriFor(ADB_WIFI_ENABLED), false, observer,
+            )
+            app.contentResolver.registerContentObserver(
+                Settings.Global.getUriFor(DeathWitnessPlan.ADB_ENABLED_KEY), false, observer,
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Death witness settings observer registration failed: ${e.javaClass.simpleName}")
+        }
+    }
+
+    private fun unregisterDeathWitnessObservers() {
+        if (!deathWitnessRegistered) return
+        deathWitnessRegistered = false
+        try {
+            val cm = app.getSystemService(ConnectivityManager::class.java)
+            cm?.unregisterNetworkCallback(wifiNetworkCallback)
+            cm?.unregisterNetworkCallback(cellNetworkCallback)
+        } catch (e: Exception) {
+            Log.w(TAG, "Death witness network callback removal failed: ${e.javaClass.simpleName}")
+        }
+        try {
+            deathSettingsObserver?.let { app.contentResolver.unregisterContentObserver(it) }
+            deathSettingsObserver = null
+        } catch (e: Exception) {
+            Log.w(TAG, "Death witness settings observer removal failed: ${e.javaClass.simpleName}")
+        }
+    }
+
+    /** Records value transitions of the two trigger settings; the writer is not visible here. */
+    private fun onDeathSettingChanged() {
+        val wifi = try {
+            Settings.Global.getString(app.contentResolver, ADB_WIFI_ENABLED)
+        } catch (e: Exception) {
+            return
+        }
+        if (wifi != lastAdbWifiSetting) {
+            val from = lastAdbWifiSetting
+            lastAdbWifiSetting = wifi
+            scope.launch { appendRingEvent(DeathWitnessPlan.KIND_SETTING_ADB_WIFI, "$from->$wifi") }
+        }
+        val enabled = try {
+            Settings.Global.getString(app.contentResolver, DeathWitnessPlan.ADB_ENABLED_KEY)
+        } catch (e: Exception) {
+            return
+        }
+        if (enabled != lastAdbEnabledSetting) {
+            val from = lastAdbEnabledSetting
+            lastAdbEnabledSetting = enabled
+            scope.launch { appendRingEvent(DeathWitnessPlan.KIND_SETTING_ADB_ENABLED, "$from->$enabled") }
+        }
+    }
+
+    private fun currentDeathSettings(): DeathSettings = DeathSettings(
+        adbWifiEnabled = try {
+            Settings.Global.getString(app.contentResolver, ADB_WIFI_ENABLED)
+        } catch (e: Exception) {
+            null
+        },
+        adbEnabled = try {
+            Settings.Global.getString(app.contentResolver, DeathWitnessPlan.ADB_ENABLED_KEY)
+        } catch (e: Exception) {
+            null
+        },
+    )
+
+    /** Connectivity at this moment; SSID is best-effort and never fails the read. */
+    private fun currentWifiState(): DeathWifiState = try {
+        val cm = app.getSystemService(ConnectivityManager::class.java)
+        val network = cm?.activeNetwork
+        val caps = network?.let { cm.getNetworkCapabilities(it) }
+        if (caps == null) {
+            DeathWifiState(connected = false, transport = null, ssid = null, validated = null)
+        } else {
+            val transport = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+                else -> null
+            }
+            val ssid = (caps.transportInfo as? WifiInfo)?.ssid
+                ?.trim('"')?.takeIf { it.isNotEmpty() && it != "<unknown ssid>" }
+            DeathWifiState(
+                connected = true,
+                transport = transport,
+                ssid = ssid,
+                validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+            )
+        }
+    } catch (e: Exception) {
+        Log.w(TAG, "Death witness wifi state read failed: ${e.javaClass.simpleName}")
+        DeathWifiState(connected = false, transport = null, ssid = null, validated = null)
+    }
+
+    private fun onBinderDeadWitness() {
+        appendRingEvent(DeathWitnessPlan.KIND_BINDER_DEAD, "shizuku binder dead")
+        captureDeathSnapshot()
+    }
+
+    /**
+     * Assembles and persists a death snapshot from the W-2 last-seen record, the
+     * settings/wifi read at this moment, and the ring tail. Deduped within
+     * [DEATH_SNAPSHOT_DEDUPE_MS] so the binder-dead listener and the recovery-pass
+     * fallback cannot double-record one death.
+     */
+    private fun captureDeathSnapshot() {
+        try {
+            val now = System.currentTimeMillis()
+            val newest = deathWitnessStore.loadSnapshots().lastOrNull()
+            if (newest != null && now - newest.detectedAtMs < DEATH_SNAPSHOT_DEDUPE_MS) return
+            val snapshot = DeathWitnessPlan.assemble(
+                detectedAtMs = now,
+                detectedUptimeS = uptimeS(),
+                lastSeen = witnessStore.load(),
+                settings = currentDeathSettings(),
+                wifi = currentWifiState(),
+                ring = deathWitnessStore.readEvents(),
+            )
+            deathWitnessStore.saveSnapshot(snapshot)
+            Log.i(TAG, "Death witness snapshot captured at_ms=$now ring_tail=${snapshot.ringTail.size}")
+        } catch (e: Exception) {
+            Log.w(TAG, "Death witness snapshot capture failed: ${e.javaClass.simpleName}")
+        }
+    }
+
+    /** The surface the witness steps use: Shizuku shell preferred, adb channel fallback. */
+    private suspend fun preferredShellSurface(): WatchdogSurface? {
+        val (shizukuSurface, channelSurface) = try {
+            (shizuku.isAvailable() && shizuku.hasPermission()) to channel.isConnected()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Death witness surface evaluation failed: ${e.javaClass.simpleName}")
+            false to false
+        }
+        return HealWatchdogPlan.preferredSurface(shizukuSurface, channelSurface)
+    }
+
+    private suspend fun execOnSurface(surface: WatchdogSurface, command: String, timeoutMs: Long): String? = try {
+        when (surface) {
+            WatchdogSurface.SHIZUKU -> shizuku.executeShellCommandCapturing(
+                arrayOf("sh", "-c", command), timeoutMs,
+            ).takeIf { it.exitCode == 0 && !it.truncated }?.stdout
+            WatchdogSurface.CHANNEL -> channel.exec(command, timeoutMs)
+                .takeIf { it.exitCode == 0 && !it.truncated }?.stdout
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.w(TAG, "Death witness surface exec failed: ${e.javaClass.simpleName}")
+        null
+    }
+
+    /**
+     * Post-recovery harvest (design §3.3): on the first pass with a live surface,
+     * complete each pending snapshot and stage a copy where the VM can collect it.
+     * Also the insurance snapshot trigger: a dead binder with no snapshot inside the
+     * ring window (DeathRecipient missed) captures one here.
+     */
+    private suspend fun harvestDeathSnapshots(): String {
+        if (!pingShizukuBinder()) {
+            val newest = deathWitnessStore.loadSnapshots().lastOrNull()
+            if (newest == null ||
+                System.currentTimeMillis() - newest.detectedAtMs >= DeathWitnessPlan.RING_TAIL_WINDOW_MS
+            ) {
+                captureDeathSnapshot()
+            }
+        }
+        val pending = deathWitnessStore.pendingSnapshots()
+        if (pending.isEmpty()) return "none"
+        val surface = preferredShellSurface() ?: return "no_surface"
+        var completed = 0
+        for (snapshot in pending) {
+            val output = execOnSurface(
+                surface,
+                DeathWitnessPlan.buildHarvestCommand(snapshot.detectedAtMs),
+                DEATH_HARVEST_TIMEOUT_MS,
+            )
+            val harvest = output?.let {
+                DeathWitnessPlan.parseHarvest(it, snapshot.detectedAtMs, System.currentTimeMillis())
+            } ?: continue
+            val done = DeathWitnessPlan.completeHarvest(snapshot, harvest)
+            deathWitnessStore.saveSnapshot(done)
+            stageDeathSnapshot(surface, done)
+            completed++
+            Log.i(TAG, "Death witness harvest complete snapshot_at_ms=${snapshot.detectedAtMs}")
+        }
+        return "harvested=$completed/${pending.size}"
+    }
+
+    /**
+     * Stages a completed snapshot under [DeathWitnessPlan.STAGE_DIR]. The shell surface
+     * runs as a different uid and cannot read app-private files, so the snapshot JSON
+     * travels inside the command, base64-encoded (see [DeathWitnessPlan.buildStageCommand]).
+     */
+    private suspend fun stageDeathSnapshot(surface: WatchdogSurface, snapshot: DeathSnapshot) {
+        try {
+            val base64 = java.util.Base64.getEncoder().encodeToString(
+                DeathWitnessPlan.encodeSnapshot(snapshot).toByteArray(Charsets.UTF_8),
+            )
+            execOnSurface(
+                surface,
+                DeathWitnessPlan.buildStageCommand(base64, snapshot.detectedAtMs),
+                DEATH_STAGE_TIMEOUT_MS,
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Death witness stage-out failed: ${e.javaClass.simpleName}")
+        }
     }
 
     /**
@@ -407,6 +709,20 @@ internal class McpMaintenance(
             for (transition in transitions) {
                 Log.i(TAG, "Identity witness transition field=${transition.field}")
             }
+            // W-3 ring linkage: reference the W-2 transition by time instead of
+            // duplicating the identity in the ring (design §3.1).
+            deathWitnessStore.appendEvents(transitions.map { transition ->
+                DeathRingEvent(
+                    atMs = now,
+                    uptimeS = uptimeS(),
+                    kind = when (transition.field) {
+                        IdentityWitnessPlan.FIELD_SERVER -> DeathWitnessPlan.KIND_SERVER_IDENTITY
+                        IdentityWitnessPlan.FIELD_WATCHDOG -> DeathWitnessPlan.KIND_WATCHDOG_IDENTITY
+                        else -> DeathWitnessPlan.KIND_ADBD_IDENTITY
+                    },
+                    detail = "w2_transition field=${transition.field} atMs=$now",
+                )
+            })
         }
         if (merged != stored) witnessStore.save(merged)
         return if (observation.anyObserved) "recorded" else "unobserved"
@@ -467,6 +783,9 @@ internal class McpMaintenance(
                 // Death-evidence witness (W-2): observation only, after the heal steps,
                 // and through checkStep so it can never fail or alter the pass.
                 checkStep("witness") { witnessIdentities() }
+                // Death witness (W-3): fallback snapshot trigger + post-recovery harvest,
+                // likewise observation only and isolated by checkStep.
+                checkStep("deathHarvest") { harvestDeathSnapshots() }
             } finally {
                 recoveryCheck.unlock()
             }
@@ -1006,6 +1325,9 @@ internal class McpMaintenance(
         private const val WATCHDOG_LAUNCH_TIMEOUT_MS = 10_000L
         private const val WATCHDOG_PROBE_TIMEOUT_MS = 5_000L
         private const val WITNESS_PROBE_TIMEOUT_MS = 5_000L
+        private const val DEATH_HARVEST_TIMEOUT_MS = 20_000L
+        private const val DEATH_STAGE_TIMEOUT_MS = 10_000L
+        private const val DEATH_SNAPSHOT_DEDUPE_MS = 60_000L
         private const val SURFACE_SHIZUKU = 1
         private const val SURFACE_CHANNEL = 2
 
