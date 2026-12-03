@@ -396,20 +396,32 @@ internal class McpMaintenance(
 
     private fun onBinderDeadWitness() {
         appendRingEvent(DeathWitnessPlan.KIND_BINDER_DEAD, "shizuku binder dead")
-        captureDeathSnapshot()
+        captureDeathSnapshot(DeathTrigger.BINDER_DEAD)
     }
 
     /**
      * Assembles and persists a death snapshot from the W-2 last-seen record, the
      * settings/wifi read at this moment, and the ring tail. Deduped within
      * [DEATH_SNAPSHOT_DEDUPE_MS] so the binder-dead listener and the recovery-pass
-     * fallback cannot double-record one death.
+     * fallback cannot double-record one death; a listener capture inside the window
+     * upgrades an insurance snapshot of the same death instead of being dropped.
      */
-    private fun captureDeathSnapshot() {
+    private fun captureDeathSnapshot(trigger: DeathTrigger) {
         try {
             val now = System.currentTimeMillis()
             val newest = deathWitnessStore.loadSnapshots().lastOrNull()
-            if (newest != null && now - newest.detectedAtMs < DEATH_SNAPSHOT_DEDUPE_MS) return
+            when (DeathWitnessPlan.captureAction(newest, now, trigger, DEATH_SNAPSHOT_DEDUPE_MS)) {
+                DeathCaptureAction.SKIP -> return
+                DeathCaptureAction.UPGRADE_TO_DEATH -> {
+                    // The store merges this with the current file (harvest kept); a copy already
+                    // staged as insurance loses its stage mark there and is staged again as a death.
+                    val upgraded = checkNotNull(newest).copy(trigger = DeathTrigger.BINDER_DEAD, stagedAtMs = null)
+                    deathWitnessStore.saveSnapshot(upgraded)
+                    Log.i(TAG, "Death witness snapshot upgraded to binder_dead at_ms=${upgraded.detectedAtMs}")
+                    return
+                }
+                DeathCaptureAction.CAPTURE -> Unit
+            }
             val snapshot = DeathWitnessPlan.assemble(
                 detectedAtMs = now,
                 detectedUptimeS = uptimeS(),
@@ -417,9 +429,10 @@ internal class McpMaintenance(
                 settings = currentDeathSettings(),
                 wifi = currentWifiState(),
                 ring = deathWitnessStore.readEvents(),
+                trigger = trigger,
             )
             deathWitnessStore.saveSnapshot(snapshot)
-            Log.i(TAG, "Death witness snapshot captured at_ms=$now ring_tail=${snapshot.ringTail.size}")
+            Log.i(TAG, "Death witness snapshot captured at_ms=$now trigger=${trigger.wire} ring_tail=${snapshot.ringTail.size}")
         } catch (e: Exception) {
             Log.w(TAG, "Death witness snapshot capture failed: ${e.javaClass.simpleName}")
         }
@@ -465,12 +478,19 @@ internal class McpMaintenance(
             if (newest == null ||
                 System.currentTimeMillis() - newest.detectedAtMs >= DeathWitnessPlan.RING_TAIL_WINDOW_MS
             ) {
-                captureDeathSnapshot()
+                captureDeathSnapshot(DeathTrigger.INSURANCE)
             }
         }
         val pending = deathWitnessStore.pendingSnapshots()
-        if (pending.isEmpty()) return "none"
+        val unstaged = deathWitnessStore.loadSnapshots().filter(DeathWitnessPlan::awaitingStage)
+        if (pending.isEmpty() && unstaged.isEmpty()) return "none"
         val surface = preferredShellSurface() ?: return "no_surface"
+        // A harvested snapshot whose stage-out failed is retried: until it is staged the VM
+        // cannot collect it, and retention keeps protecting it if it is a death.
+        var restaged = 0
+        for (snapshot in unstaged) {
+            if (stageDeathSnapshot(surface, snapshot)) restaged++
+        }
         var completed = 0
         for (snapshot in pending) {
             val output = execOnSurface(
@@ -487,7 +507,7 @@ internal class McpMaintenance(
             completed++
             Log.i(TAG, "Death witness harvest complete snapshot_at_ms=${snapshot.detectedAtMs}")
         }
-        return "harvested=$completed/${pending.size}"
+        return "harvested=$completed/${pending.size} restaged=$restaged/${unstaged.size}"
     }
 
     /**
@@ -495,19 +515,23 @@ internal class McpMaintenance(
      * runs as a different uid and cannot read app-private files, so the snapshot JSON
      * travels inside the command, base64-encoded (see [DeathWitnessPlan.buildStageCommand]).
      */
-    private suspend fun stageDeathSnapshot(surface: WatchdogSurface, snapshot: DeathSnapshot) {
-        try {
-            val base64 = java.util.Base64.getEncoder().encodeToString(
-                DeathWitnessPlan.encodeSnapshot(snapshot).toByteArray(Charsets.UTF_8),
-            )
-            execOnSurface(
-                surface,
-                DeathWitnessPlan.buildStageCommand(base64, snapshot.detectedAtMs),
-                DEATH_STAGE_TIMEOUT_MS,
-            )
-        } catch (e: Exception) {
-            Log.w(TAG, "Death witness stage-out failed: ${e.javaClass.simpleName}")
-        }
+    private suspend fun stageDeathSnapshot(surface: WatchdogSurface, snapshot: DeathSnapshot): Boolean = try {
+        val base64 = java.util.Base64.getEncoder().encodeToString(
+            DeathWitnessPlan.encodeSnapshot(snapshot).toByteArray(Charsets.UTF_8),
+        )
+        val staged = execOnSurface(
+            surface,
+            DeathWitnessPlan.buildStageCommand(base64, snapshot.detectedAtMs),
+            DEATH_STAGE_TIMEOUT_MS,
+        ) != null
+        // Recorded only on success: an unstaged death stays protected and is retried.
+        if (staged) deathWitnessStore.saveSnapshot(snapshot.copy(stagedAtMs = System.currentTimeMillis()))
+        staged
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.w(TAG, "Death witness stage-out failed: ${e.javaClass.simpleName}")
+        false
     }
 
     /**
