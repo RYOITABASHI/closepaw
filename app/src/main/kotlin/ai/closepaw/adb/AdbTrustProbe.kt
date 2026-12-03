@@ -1,19 +1,10 @@
 package ai.closepaw.adb
 
 import java.net.ConnectException
-import java.net.InetSocketAddress
-import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
-import java.security.Principal
 import java.security.PrivateKey
-import java.security.SecureRandom
 import java.security.cert.X509Certificate
-import javax.net.ssl.SSLContext
-import javax.net.ssl.SSLSocket
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509ExtendedKeyManager
-import javax.net.ssl.X509TrustManager
 
 /** Outcome of a diagnostic TLS handshake against the local adbd connect port. */
 internal enum class AdbTlsTrust { TRUSTED, CERT_REJECTED, INCONCLUSIVE }
@@ -107,6 +98,7 @@ internal data class AdbProbeObservation(
     val form: String,
     val exceptionClass: String?,
     val alert: String?,
+    val trace: AdbHandshakeTrace? = null,
 )
 
 internal data class AdbProbeResult(
@@ -115,9 +107,14 @@ internal data class AdbProbeResult(
 )
 
 /**
- * The raw signals one probe run produced. [AdbTrustProbe] gathers them from
- * a real socket; [classifyProbe] is pure over them so every shape is
+ * The raw signals one probe run produced. [AdbHandshakeDriver] gathers them
+ * from a real socket; [classifyProbe] is pure over them so every shape is
  * unit-testable without a device.
+ *
+ * [certificatePresented] is a direct wire observation when a [trace] is
+ * present: the flight carrying our certificate was written to the socket
+ * ([AdbHandshakeTrace.certificateOnWire]), not merely that the TLS stack
+ * consulted the key manager.
  */
 internal data class AdbProbeSignals(
     val tcpConnected: Boolean,
@@ -125,6 +122,7 @@ internal data class AdbProbeSignals(
     val handshakeCompleted: Boolean,
     val postHandshakeTerminated: Boolean,
     val error: Throwable?,
+    val trace: AdbHandshakeTrace? = null,
 )
 
 /**
@@ -151,7 +149,13 @@ internal fun classifyProbe(signals: AdbProbeSignals): AdbProbeResult {
     val alert = tlsAlertToken(signals.error)
     val exceptionClass = deepestCause(signals.error)?.javaClass?.simpleName
     fun result(trust: AdbTlsTrust, phase: AdbProbePhase, form: String) =
-        AdbProbeResult(trust, AdbProbeObservation(phase, form, exceptionClass, alert))
+        AdbProbeResult(trust, AdbProbeObservation(phase, form, exceptionClass, alert, signals.trace))
+
+    // Our side answered the server's CertificateRequest without our chain:
+    // whatever adbd says next is about an empty Certificate, not our key.
+    if (signals.trace?.emptyCertificateFlight == true && !signals.certificatePresented) {
+        return result(AdbTlsTrust.INCONCLUSIVE, AdbProbePhase.HANDSHAKE_BEFORE_CERT, "empty_certificate_sent")
+    }
 
     if (alert == "certificate_unknown") {
         val phase = when {
@@ -262,7 +266,8 @@ internal fun probeAuditEvidence(result: AdbProbeResult, port: Int): String =
         "probe_form=${result.observation.form} " +
         "probe_error=${result.observation.exceptionClass ?: "none"} " +
         "probe_alert=${result.observation.alert ?: "none"} " +
-        "probe_port=$port"
+        "probe_port=$port" +
+        (result.observation.trace?.let { " " + it.auditFields() } ?: "")
 
 /**
  * Diagnostic handshake that presents the channel identity to adbd exactly the
@@ -274,147 +279,35 @@ internal fun probeAuditEvidence(result: AdbProbeResult, port: Int): String =
  * trust manager accepts the server side unconditionally because the only
  * question being asked is whether the server accepts *our* certificate.
  *
- * After a completed handshake the probe listens briefly: a trusting adbd
- * waits for the client to open the protocol exchange, while a rejecting one
- * (the TLS 1.3 client-certificate verdict) hangs up at once. That read is
- * what separates TRUSTED from the post-handshake termination form.
+ * The handshake is driven flight by flight by [AdbHandshakeDriver], so the
+ * phase is observed on the wire: "certificate presented" means the flight
+ * carrying our certificate was written to the socket. After a completed
+ * handshake the probe listens briefly: a trusting adbd waits for the client
+ * to open the protocol exchange, while a rejecting one (the TLS 1.3
+ * client-certificate verdict) alerts or hangs up at once.
  */
 internal object AdbTrustProbe {
 
     fun probe(manager: AdbConnectionManager, port: Int, timeoutMs: Int = 5_000): AdbProbeResult {
-        val keyManager: ChannelKeyManager
-        val context: SSLContext
-        try {
-            keyManager = ChannelKeyManager(manager.privateKey, manager.certificate as X509Certificate)
-            context = SSLContext.getInstance("TLS")
-            context.init(
-                arrayOf(keyManager),
-                arrayOf<TrustManager>(AcceptingTrustManager),
-                SecureRandom(),
-            )
+        val identity = try {
+            manager.privateKey to (manager.certificate as X509Certificate)
         } catch (e: Exception) {
-            return classifyProbe(
-                AdbProbeSignals(
-                    tcpConnected = false,
-                    certificatePresented = false,
-                    handshakeCompleted = false,
-                    postHandshakeTerminated = false,
-                    error = e,
-                ),
-            )
+            return classifyProbe(AdbProbeSignals(false, false, false, false, e))
         }
-
-        val raw = Socket()
-        try {
-            raw.connect(InetSocketAddress(AdbConnectionManager.LOCALHOST, port), timeoutMs)
-        } catch (e: Exception) {
-            return classifyProbe(
-                AdbProbeSignals(
-                    tcpConnected = false,
-                    certificatePresented = false,
-                    handshakeCompleted = false,
-                    postHandshakeTerminated = false,
-                    error = e,
-                ),
-            )
-        }
-
-        var handshakeError: Throwable? = null
-        var terminated = false
-        var terminatedError: Throwable? = null
-        try {
-            raw.use {
-                val socket = context.socketFactory.createSocket(
-                    raw,
-                    AdbConnectionManager.LOCALHOST,
-                    port,
-                    true,
-                ) as SSLSocket
-                socket.soTimeout = timeoutMs
-                socket.use {
-                    it.startHandshake()
-                    it.soTimeout = POST_HANDSHAKE_READ_TIMEOUT_MS
-                    try {
-                        if (it.inputStream.read() == -1) terminated = true
-                    } catch (e: SocketTimeoutException) {
-                        // The peer is waiting for us to speak first: alive.
-                    } catch (e: Exception) {
-                        terminated = true
-                        terminatedError = e
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            handshakeError = e
-        }
-        return classifyProbe(
-            AdbProbeSignals(
-                tcpConnected = true,
-                certificatePresented = keyManager.certificatePresented,
-                handshakeCompleted = handshakeError == null,
-                postHandshakeTerminated = terminated,
-                error = handshakeError ?: terminatedError,
-            ),
-        )
+        return probeIdentity(identity.first, identity.second, AdbConnectionManager.LOCALHOST, port, timeoutMs)
     }
 
-    /** Presents exactly one identity: the channel's stored key and certificate. */
-    private class ChannelKeyManager(
-        private val privateKey: PrivateKey,
-        private val certificate: X509Certificate,
-    ) : X509ExtendedKeyManager() {
-        private val chain = arrayOf(certificate)
-
-        /**
-         * Set when the TLS stack selects this identity for presentation —
-         * i.e. the handshake reached the client-certificate phase. This is
-         * the signal that separates "failed before our certificate" from
-         * "failed at/after the server's verdict on it".
-         */
-        @Volatile var certificatePresented: Boolean = false
-            private set
-
-        override fun getClientAliases(keyType: String?, issuers: Array<out Principal>?): Array<String> =
-            arrayOf(ALIAS)
-
-        override fun chooseClientAlias(
-            keyType: Array<out String>?,
-            issuers: Array<out Principal>?,
-            socket: Socket?,
-        ): String {
-            certificatePresented = true
-            return ALIAS
-        }
-
-        override fun getServerAliases(keyType: String?, issuers: Array<out Principal>?): Array<String> =
-            arrayOf(ALIAS)
-
-        override fun chooseServerAlias(
-            keyType: String?,
-            issuers: Array<out Principal>?,
-            socket: Socket?,
-        ): String = ALIAS
-
-        override fun getCertificateChain(alias: String?): Array<X509Certificate> {
-            certificatePresented = true
-            return chain
-        }
-
-        override fun getPrivateKey(alias: String?): PrivateKey {
-            certificatePresented = true
-            return privateKey
-        }
-
-        private companion object {
-            const val ALIAS = "closepaw-channel"
-        }
-    }
-
-    private object AcceptingTrustManager : X509TrustManager {
-        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-    }
+    /** The device-independent core, exercised against real TLS servers in unit tests. */
+    fun probeIdentity(
+        privateKey: PrivateKey,
+        certificate: X509Certificate,
+        host: String,
+        port: Int,
+        timeoutMs: Int = 5_000,
+        postHandshakeReadMs: Int = POST_HANDSHAKE_READ_TIMEOUT_MS,
+    ): AdbProbeResult = classifyProbe(
+        AdbHandshakeDriver.run(privateKey, certificate, host, port, timeoutMs, postHandshakeReadMs).signals,
+    )
 
     /** Long enough for a rejecting peer's hangup to land; a trusting peer just lets it lapse. */
     private const val POST_HANDSHAKE_READ_TIMEOUT_MS = 1_000

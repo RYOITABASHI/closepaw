@@ -48,6 +48,7 @@ jobs:
           --tests 'ai.closepaw.app.AdbTrustRepairPlanTest'
           --tests 'ai.closepaw.app.AdbTrustRepairTest'
           --tests 'ai.closepaw.adb.AdbTrustProbeTest'
+          --tests 'ai.closepaw.adb.AdbHandshakeDriverTest'
           --tests 'ai.closepaw.rpc.RpcAdbSeparationTest'
           --tests 'ai.closepaw.app.VirtualDisplayReadinessTest'
           --tests 'ai.closepaw.mcp.McpStatusTest'

@@ -18,7 +18,10 @@ import java.security.cert.Certificate
 import java.security.interfaces.RSAPublicKey
 import java.util.Base64
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Presents the shell channel's own stored certificate as a [PairingIdentity].
@@ -87,8 +90,16 @@ internal class AdbTrustRepair(
 
     private fun record(detail: String, evidence: String? = null) = recordEvent(detail, evidence)
 
-    /** Returns true when the channel ends the repair connected. */
-    suspend fun run(): Boolean {
+    /**
+     * Returns true when the channel ends the repair connected. Bounded as a
+     * whole: the caller holds the heal gate for the duration, and pairing plus
+     * verification retries could otherwise stretch past a minute.
+     */
+    suspend fun run(): Boolean =
+        withTimeoutOrNull(RUN_TIMEOUT_MS) { runUnbounded() }
+            ?: false.also { record("adb_trust_repair_timed_out", "timeout_ms=$RUN_TIMEOUT_MS") }
+
+    private suspend fun runUnbounded(): Boolean {
         val manager = AdbConnectionManager.loadExisting(app) ?: run {
             record(
                 if (AdbConnectionManager.identityState(app) == AdbIdentityState.UNREADABLE) {
@@ -112,7 +123,10 @@ internal class AdbTrustRepair(
         ) {
             channel.connectAuto()
         }
-        record(if (connected) "adb_trust_repaired" else "adb_trust_repair_unverified")
+        record(
+            if (connected) "adb_trust_repaired" else "adb_trust_repair_unverified",
+            if (connected) null else "connect_error=${channel.lastConnectionError ?: "none"}",
+        )
         return connected
     }
 
@@ -181,7 +195,15 @@ internal class AdbTrustRepair(
         val portChanged = resolved == null || resolved != port
         val second = if (portChanged) null else AdbTrustProbe.probe(manager, port)
         return when (confirmProbeTrustLoss(first, second, portChanged)) {
-            AdbProbeConfirmation.CONFIRMED_TRUST_LOSS -> true
+            AdbProbeConfirmation.CONFIRMED_TRUST_LOSS -> {
+                // The wire evidence that authorized pairing, so the field record
+                // shows the certificate flight left before adbd's verdict.
+                record(
+                    "adb_trust_repair_trust_loss_confirmed",
+                    probeAuditEvidence(checkNotNull(second), port) + " first_form=${first.observation.form}",
+                )
+                true
+            }
             AdbProbeConfirmation.PORT_CHANGED -> {
                 record(
                     "adb_trust_repair_inconclusive",
@@ -201,28 +223,40 @@ internal class AdbTrustRepair(
         }
     }
 
-    /** Opens the pairing service with a fresh PSK and pairs the channel identity. Mirrors the CDP self-pair flow. */
+    /**
+     * Opens the pairing service with a fresh PSK and pairs the channel identity. Mirrors the CDP
+     * self-pair flow. The pairing service is closed on every path once its open was attempted
+     * (including a failed port discovery after the service was enabled, and cancellation), and a
+     * failure records which step failed and the exception class so a field run is diagnosable.
+     */
     private suspend fun pair(identity: PairingIdentity): Boolean {
         val pskText = ByteArray(PSK_BYTES).also { SecureRandom().nextBytes(it) }
             .joinToString("") { "%02x".format(it) }
         val psk = pskText.toByteArray(Charsets.UTF_8)
+        var step = "open_pair_port"
+        var pairPort = -1
         return try {
-            val pairPort = wirelessManager.openPairPort(PAIR_SERVICE_NAME, psk)
-            try {
-                // The peer-info name is the channel's own device name (see
-                // AdbConnectionManager), so the adb_keys entry reads as the
-                // channel's, distinct from the CDP stack's "ClosePaw@…" entry.
-                AdbPairingClient(identity, deviceLabel = CHANNEL_DEVICE_LABEL)
-                    .pair(AdbConnectionManager.LOCALHOST, pairPort, psk)
-                true
-            } finally {
-                runCatching { wirelessManager.closePairPort() }
-            }
+            pairPort = wirelessManager.openPairPort(PAIR_SERVICE_NAME, psk)
+            step = "pair"
+            // The peer-info name is the channel's own device name (see
+            // AdbConnectionManager), so the adb_keys entry reads as the
+            // channel's, distinct from the CDP stack's "ClosePaw@…" entry.
+            AdbPairingClient(identity, deviceLabel = CHANNEL_DEVICE_LABEL)
+                .pair(AdbConnectionManager.LOCALHOST, pairPort, psk)
+            record("adb_trust_repair_paired", "pair_port=$pairPort")
+            true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            record("adb_trust_repair_pair_failed")
+            record(
+                "adb_trust_repair_pair_failed",
+                "pair_step=$step pair_port=$pairPort pair_error=${e.javaClass.simpleName}",
+            )
             false
+        } finally {
+            withContext(NonCancellable) {
+                runCatching { wirelessManager.closePairPort() }
+            }
         }
     }
 
@@ -231,5 +265,6 @@ internal class AdbTrustRepair(
         const val PAIR_SERVICE_NAME = "ClosePaw"
         const val CHANNEL_DEVICE_LABEL = "closepaw-spike"
         const val POST_PAIR_SETTLE_MS = 500L
+        const val RUN_TIMEOUT_MS = 90_000L
     }
 }
