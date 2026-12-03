@@ -151,14 +151,14 @@ internal fun classifyProbe(signals: AdbProbeSignals): AdbProbeResult {
     fun result(trust: AdbTlsTrust, phase: AdbProbePhase, form: String) =
         AdbProbeResult(trust, AdbProbeObservation(phase, form, exceptionClass, alert, signals.trace))
 
-    // Our side answered the server's CertificateRequest without our chain:
-    // whatever adbd says next is about an empty Certificate, not our key.
     // adbd never asked for TLS (the ADB CNXN got another answer, or none):
     // the probe never reached a handshake, so nothing is known about trust.
     val preamble = signals.trace?.preamble
     if (preamble != null && preamble != AdbHandshakeDriver.PREAMBLE_STLS) {
         return result(AdbTlsTrust.INCONCLUSIVE, AdbProbePhase.PRE_TLS, "preamble_$preamble")
     }
+    // Our side answered the server's CertificateRequest without our chain:
+    // whatever adbd says next is about an empty Certificate, not our key.
     if (signals.trace?.emptyCertificateFlight == true && !signals.certificatePresented) {
         return result(AdbTlsTrust.INCONCLUSIVE, AdbProbePhase.HANDSHAKE_BEFORE_CERT, "empty_certificate_sent")
     }

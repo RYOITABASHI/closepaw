@@ -48,7 +48,8 @@ internal data class AdbHandshakeTrace(
      * How adbd answered the plaintext ADB CNXN that precedes TLS on the
      * wireless-debugging port: "stls" (TLS upgrade requested, the expected
      * answer), "auth"/"cnxn"/"other" (some other ADB message), "eof" (closed
-     * without answering), "timeout". Null when the preamble never ran.
+     * without answering), "reset", "write_failed", "timeout". Null when the
+     * preamble never ran.
      */
     val preamble: String? = null,
 ) {
@@ -186,8 +187,13 @@ internal object AdbHandshakeDriver {
          * adbd actually runs. Returns adbd's answer as a token.
          */
         fun adbPreamble(): String {
-            output.write(adbMessage(A_CNXN, A_VERSION, MAX_PAYLOAD, CNXN_BANNER))
-            output.flush()
+            try {
+                output.write(adbMessage(A_CNXN, A_VERSION, MAX_PAYLOAD, CNXN_BANNER))
+                output.flush()
+            } catch (e: java.io.IOException) {
+                preamble = "write_failed"
+                return "write_failed"
+            }
             val header = ByteArray(ADB_HEADER_BYTES)
             var read = 0
             val answer = try {

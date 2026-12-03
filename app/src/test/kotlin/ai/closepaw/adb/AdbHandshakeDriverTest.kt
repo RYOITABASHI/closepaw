@@ -233,7 +233,7 @@ class AdbHandshakeDriverTest {
         val input = raw.getInputStream()
         val output = raw.getOutputStream()
         if (verdict == Verdict.DROP_WITHOUT_ANSWER) {
-            input.read(ByteArray(4096))
+            readMessage(input)
             return
         }
         // adbd's wireless-debugging preamble: CNXN in, STLS out, client's STLS in.
