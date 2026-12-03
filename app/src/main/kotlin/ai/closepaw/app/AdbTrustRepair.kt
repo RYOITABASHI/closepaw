@@ -181,7 +181,15 @@ internal class AdbTrustRepair(
         val portChanged = resolved == null || resolved != port
         val second = if (portChanged) null else AdbTrustProbe.probe(manager, port)
         return when (confirmProbeTrustLoss(first, second, portChanged)) {
-            AdbProbeConfirmation.CONFIRMED_TRUST_LOSS -> true
+            AdbProbeConfirmation.CONFIRMED_TRUST_LOSS -> {
+                // The wire evidence that authorized pairing, so the field record
+                // shows the certificate flight left before adbd's verdict.
+                record(
+                    "adb_trust_repair_trust_loss_confirmed",
+                    probeAuditEvidence(checkNotNull(second), port) + " first_form=${first.observation.form}",
+                )
+                true
+            }
             AdbProbeConfirmation.PORT_CHANGED -> {
                 record(
                     "adb_trust_repair_inconclusive",
