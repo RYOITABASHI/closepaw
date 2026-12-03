@@ -50,6 +50,7 @@ jobs:
           --tests 'ai.closepaw.adb.AdbTrustProbeTest'
           --tests 'ai.closepaw.adb.AdbHandshakeDriverTest'
           --tests 'ai.closepaw.rpc.RpcAdbSeparationTest'
+          --tests 'ai.closepaw.rpc.RpcSnapshotRefreshTest'
           --tests 'ai.closepaw.app.VirtualDisplayReadinessTest'
           --tests 'ai.closepaw.mcp.McpStatusTest'
           --tests 'ai.closepaw.app.RunRecoveryStoreTest'
