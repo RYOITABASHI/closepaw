@@ -206,18 +206,35 @@ class AdbTrustProbeTest {
 
     // --- Bundle 2b: two-probe reproduction rule ---
 
-    private fun probeResult(trust: AdbTlsTrust, form: String) = AdbProbeResult(
+    private val sentFlight = AdbHandshakeTrace(
+        rxBytes = 3000,
+        txBytes = 2000,
+        certificateRequested = true,
+        certificateFlightBytes = 1500,
+        emptyCertificateFlight = false,
+        certificateDerBytes = 800,
+        rxBeforeChainServed = 3000,
+        preamble = "stls",
+    )
+
+    private fun probeResult(
+        trust: AdbTlsTrust,
+        form: String,
+        phase: AdbProbePhase = AdbProbePhase.CERT_PRESENTED,
+        trace: AdbHandshakeTrace? = sentFlight,
+    ) = AdbProbeResult(
         trust = trust,
         observation = AdbProbeObservation(
-            phase = AdbProbePhase.CERT_PRESENTED,
+            phase = phase,
             form = form,
             exceptionClass = "SSLHandshakeException",
             alert = null,
+            trace = trace,
         ),
     )
 
     @Test
-    fun `trust loss is confirmed only by two identical rejections`() {
+    fun `trust loss is confirmed by two rejections after the certificate was sent`() {
         val first = probeResult(AdbTlsTrust.CERT_REJECTED, "abort_after_cert")
         val second = probeResult(AdbTlsTrust.CERT_REJECTED, "abort_after_cert")
         assertThat(confirmProbeTrustLoss(first, second, portChanged = false))
@@ -225,17 +242,49 @@ class AdbTrustProbeTest {
     }
 
     @Test
-    fun `a single rejection does not confirm trust loss`() {
-        val first = probeResult(AdbTlsTrust.CERT_REJECTED, "post_handshake_terminated")
-        assertThat(confirmProbeTrustLoss(first, second = null, portChanged = false))
+    fun `rejections after the certificate confirm even when the form differs`() {
+        // Owner decision 2026-12-03: alert vs reset is a timing artifact of the same verdict.
+        val first = probeResult(AdbTlsTrust.CERT_REJECTED, "alert_certificate_unknown", AdbProbePhase.POST_HANDSHAKE_TERMINATED)
+        val second = probeResult(AdbTlsTrust.CERT_REJECTED, "post_handshake_terminated", AdbProbePhase.POST_HANDSHAKE_TERMINATED)
+        assertThat(confirmProbeTrustLoss(first, second, portChanged = false))
+            .isEqualTo(AdbProbeConfirmation.CONFIRMED_TRUST_LOSS)
+    }
+
+    @Test
+    fun `a rejection without the certificate flight on the wire never confirms`() {
+        val noFlight = sentFlight.copy(certificateFlightBytes = 0)
+        val first = probeResult(AdbTlsTrust.CERT_REJECTED, "abort_after_cert", trace = noFlight)
+        val second = probeResult(AdbTlsTrust.CERT_REJECTED, "abort_after_cert", trace = noFlight)
+        assertThat(confirmProbeTrustLoss(first, second, portChanged = false))
+            .isEqualTo(AdbProbeConfirmation.INCONCLUSIVE)
+        val untraced = probeResult(AdbTlsTrust.CERT_REJECTED, "abort_after_cert", trace = null)
+        assertThat(confirmProbeTrustLoss(untraced, untraced, portChanged = false))
             .isEqualTo(AdbProbeConfirmation.INCONCLUSIVE)
     }
 
     @Test
-    fun `a second rejection in a different form does not confirm trust loss`() {
-        val first = probeResult(AdbTlsTrust.CERT_REJECTED, "abort_after_cert")
-        val second = probeResult(AdbTlsTrust.CERT_REJECTED, "post_handshake_terminated")
+    fun `a rejection before the certificate phase never confirms`() {
+        val first = probeResult(AdbTlsTrust.CERT_REJECTED, "alert_certificate_unknown", AdbProbePhase.HANDSHAKE_BEFORE_CERT)
+        val second = probeResult(AdbTlsTrust.CERT_REJECTED, "alert_certificate_unknown", AdbProbePhase.HANDSHAKE_BEFORE_CERT)
         assertThat(confirmProbeTrustLoss(first, second, portChanged = false))
+            .isEqualTo(AdbProbeConfirmation.INCONCLUSIVE)
+    }
+
+    @Test
+    fun `a preamble without stls is inconclusive before tls`() {
+        val result = classifyProbe(
+            signals(error = java.io.IOException("adb preamble answered: auth"))
+                .copy(trace = sentFlight.copy(preamble = "auth", certificateFlightBytes = 0, rxBytes = 0)),
+        )
+        assertThat(result.trust).isEqualTo(AdbTlsTrust.INCONCLUSIVE)
+        assertThat(result.observation.phase).isEqualTo(AdbProbePhase.PRE_TLS)
+        assertThat(result.observation.form).isEqualTo("preamble_auth")
+    }
+
+    @Test
+    fun `a single rejection does not confirm trust loss`() {
+        val first = probeResult(AdbTlsTrust.CERT_REJECTED, "post_handshake_terminated")
+        assertThat(confirmProbeTrustLoss(first, second = null, portChanged = false))
             .isEqualTo(AdbProbeConfirmation.INCONCLUSIVE)
     }
 

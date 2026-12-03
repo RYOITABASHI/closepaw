@@ -153,6 +153,12 @@ internal fun classifyProbe(signals: AdbProbeSignals): AdbProbeResult {
 
     // Our side answered the server's CertificateRequest without our chain:
     // whatever adbd says next is about an empty Certificate, not our key.
+    // adbd never asked for TLS (the ADB CNXN got another answer, or none):
+    // the probe never reached a handshake, so nothing is known about trust.
+    val preamble = signals.trace?.preamble
+    if (preamble != null && preamble != AdbHandshakeDriver.PREAMBLE_STLS) {
+        return result(AdbTlsTrust.INCONCLUSIVE, AdbProbePhase.PRE_TLS, "preamble_$preamble")
+    }
     if (signals.trace?.emptyCertificateFlight == true && !signals.certificatePresented) {
         return result(AdbTlsTrust.INCONCLUSIVE, AdbProbePhase.HANDSHAKE_BEFORE_CERT, "empty_certificate_sent")
     }
@@ -232,10 +238,26 @@ internal enum class AdbProbeConfirmation {
 }
 
 /**
+ * True when a rejection sits after our certificate went out: the connection
+ * was cut at or after the certificate phase, and the wire trace shows the
+ * certificate flight was actually sent.
+ */
+private fun AdbProbeResult.rejectedAfterCertificateSent(): Boolean =
+    trust == AdbTlsTrust.CERT_REJECTED &&
+        (observation.phase == AdbProbePhase.CERT_PRESENTED ||
+            observation.phase == AdbProbePhase.POST_HANDSHAKE_TERMINATED) &&
+        observation.trace?.certificateOnWire == true
+
+/**
  * The reproduction rule: a probe-classified rejection authorizes pairing
  * only when a second probe, run in the same repair attempt against the same
- * re-resolved port, classifies *identically* (same rejection, same form). A
- * port that moved between the probes is NSD rotation, not trust evidence.
+ * re-resolved port, reproduces it. Both probes must show the rejection after
+ * the certificate flight was sent ([rejectedAfterCertificateSent]); the exact
+ * form may differ (owner decision 2026-12-03: a rejecting adbd alerts and then
+ * closes with our records unread, so the client reads either the alert or a
+ * reset depending on timing). Failures before the certificate was sent,
+ * timeouts and a port that moved between the probes (NSD rotation) never
+ * confirm.
  */
 internal fun confirmProbeTrustLoss(
     first: AdbProbeResult,
@@ -247,8 +269,7 @@ internal fun confirmProbeTrustLoss(
     AdbTlsTrust.CERT_REJECTED -> when {
         portChanged -> AdbProbeConfirmation.PORT_CHANGED
         second == null -> AdbProbeConfirmation.INCONCLUSIVE
-        second.trust == AdbTlsTrust.CERT_REJECTED &&
-            second.observation.form == first.observation.form ->
+        first.rejectedAfterCertificateSent() && second.rejectedAfterCertificateSent() ->
             AdbProbeConfirmation.CONFIRMED_TRUST_LOSS
         else -> AdbProbeConfirmation.INCONCLUSIVE
     }

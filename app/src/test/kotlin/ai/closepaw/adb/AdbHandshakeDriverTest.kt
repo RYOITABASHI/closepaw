@@ -49,6 +49,12 @@ class AdbHandshakeDriverTest {
 
         /** Hang up right after the ClientHello, before any certificate exchange. */
         CLOSE_AFTER_HELLO,
+
+        /** Answer the CNXN with AUTH instead of STLS (no TLS on this port). */
+        ANSWER_AUTH,
+
+        /** adbd's observed reaction to a raw ClientHello: read it and close, never answering. */
+        DROP_WITHOUT_ANSWER,
     }
 
     private val client = identity("CN=closepaw-spike")
@@ -112,6 +118,43 @@ class AdbHandshakeDriverTest {
         assertThat(result.observation.phase).isEqualTo(AdbProbePhase.HANDSHAKE_BEFORE_CERT)
         assertThat(result.observation.trace!!.certificateOnWire).isFalse()
         assertThat(result.observation.trace!!.txBytes).isGreaterThan(0L)
+    }
+
+    @Test
+    fun `the probe speaks the adb preamble before tls`() {
+        // A server that drops a raw ClientHello (adbd's measured behaviour) would
+        // never answer; the probe must reach TLS only via CNXN -> STLS.
+        val result = probeAgainst(Verdict.REJECT_SILENTLY)
+
+        assertThat(result.observation.trace!!.preamble).isEqualTo("stls")
+        assertThat(probeAuditEvidence(result, port = 1)).contains("probe_preamble=stls")
+    }
+
+    @Test
+    fun `a peer that drops the connection without answering stays inconclusive before tls`() {
+        val result = probeAgainst(Verdict.DROP_WITHOUT_ANSWER)
+
+        assertThat(result.trust).isEqualTo(AdbTlsTrust.INCONCLUSIVE)
+        assertThat(result.observation.phase).isEqualTo(AdbProbePhase.PRE_TLS)
+        assertThat(result.observation.form).isEqualTo("preamble_eof")
+    }
+
+    @Test
+    fun `an auth answer to the preamble stays inconclusive before tls`() {
+        val result = probeAgainst(Verdict.ANSWER_AUTH)
+
+        assertThat(result.trust).isEqualTo(AdbTlsTrust.INCONCLUSIVE)
+        assertThat(result.observation.form).isEqualTo("preamble_auth")
+    }
+
+    @Test
+    fun `alert and silent rejections confirm together under the relaxed rule`() {
+        val first = probeAgainst(Verdict.REJECT_WITH_ALERT)
+        tearDown()
+        val second = probeAgainst(Verdict.REJECT_SILENTLY)
+
+        assertThat(confirmProbeTrustLoss(first, second, portChanged = false))
+            .isEqualTo(AdbProbeConfirmation.CONFIRMED_TRUST_LOSS)
     }
 
     @Test
@@ -187,8 +230,25 @@ class AdbHandshakeDriverTest {
 
     private fun serve(raw: Socket, verdict: Verdict) {
         raw.soTimeout = 5_000
+        val input = raw.getInputStream()
+        val output = raw.getOutputStream()
+        if (verdict == Verdict.DROP_WITHOUT_ANSWER) {
+            input.read(ByteArray(4096))
+            return
+        }
+        // adbd's wireless-debugging preamble: CNXN in, STLS out, client's STLS in.
+        val cnxn = readMessage(input)
+        check(cnxn.first == A_CNXN) { "expected CNXN" }
+        if (verdict == Verdict.ANSWER_AUTH) {
+            output.write(message(A_AUTH, 1, 0))
+            output.flush()
+            return
+        }
+        output.write(message(A_STLS, 0x01000000, 0))
+        output.flush()
+        check(readMessage(input).first == A_STLS) { "expected client STLS" }
         if (verdict == Verdict.CLOSE_AFTER_HELLO) {
-            raw.getInputStream().read(ByteArray(4096))
+            input.read(ByteArray(4096))
             return
         }
         val trustManager = object : X509TrustManager {
@@ -201,7 +261,7 @@ class AdbHandshakeDriverTest {
                         raw.shutdownOutput()
                         throw CertificateException("key not in adb_keys")
                     }
-                    Verdict.CLOSE_AFTER_HELLO -> error("unreachable")
+                    else -> error("unreachable")
                 }
             }
 
@@ -229,6 +289,32 @@ class AdbHandshakeDriverTest {
         }
     }
 
+    private fun readMessage(input: java.io.InputStream): Pair<Int, ByteArray> {
+        val header = ByteArray(24)
+        var read = 0
+        while (read < header.size) {
+            val n = input.read(header, read, header.size - read)
+            check(n >= 0) { "eof in adb header" }
+            read += n
+        }
+        val buf = java.nio.ByteBuffer.wrap(header).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        val command = buf.getInt(0)
+        val length = buf.getInt(12)
+        val data = ByteArray(length)
+        read = 0
+        while (read < length) {
+            val n = input.read(data, read, length - read)
+            check(n >= 0) { "eof in adb payload" }
+            read += n
+        }
+        return command to data
+    }
+
+    private fun message(command: Int, arg0: Int, arg1: Int): ByteArray =
+        java.nio.ByteBuffer.allocate(24).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            .putInt(command).putInt(arg0).putInt(arg1).putInt(0).putInt(0).putInt(command xor -1)
+            .array()
+
     private fun identity(dn: String): Pair<KeyPair, X509Certificate> {
         val keyPair = KeyPairGenerator.getInstance("RSA").apply { initialize(2048, SecureRandom()) }.generateKeyPair()
         val now = System.currentTimeMillis()
@@ -246,6 +332,9 @@ class AdbHandshakeDriverTest {
 
     private companion object {
         const val LOOPBACK = "127.0.0.1"
+        const val A_CNXN = 0x4e584e43
+        const val A_STLS = 0x534c5453
+        const val A_AUTH = 0x48545541
         val PASSWORD = "test".toCharArray()
     }
 }

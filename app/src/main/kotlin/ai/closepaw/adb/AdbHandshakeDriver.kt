@@ -8,6 +8,7 @@ import java.security.Principal
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.security.PrivateKey
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
@@ -43,6 +44,13 @@ internal data class AdbHandshakeTrace(
     val emptyCertificateFlight: Boolean,
     val certificateDerBytes: Int = 0,
     val rxBeforeChainServed: Long = 0,
+    /**
+     * How adbd answered the plaintext ADB CNXN that precedes TLS on the
+     * wireless-debugging port: "stls" (TLS upgrade requested, the expected
+     * answer), "auth"/"cnxn"/"other" (some other ADB message), "eof" (closed
+     * without answering), "timeout". Null when the preamble never ran.
+     */
+    val preamble: String? = null,
 ) {
     /**
      * The flight carrying our certificate left this process: the chain was
@@ -57,7 +65,8 @@ internal data class AdbHandshakeTrace(
             certificateFlightBytes >= certificateDerBytes
 
     fun auditFields(): String =
-        "probe_rx=$rxBytes probe_tx=$txBytes " +
+        "probe_preamble=${preamble ?: "none"} " +
+            "probe_rx=$rxBytes probe_tx=$txBytes " +
             "probe_cert_req=${if (certificateRequested) 1 else 0} " +
             "probe_cert_flight=$certificateFlightBytes" +
             if (emptyCertificateFlight) " probe_empty_cert=1" else ""
@@ -67,6 +76,17 @@ internal data class AdbHandshakeTrace(
  * Drives a client TLS handshake with an [SSLEngine] over a plain socket, so
  * every flight is produced and written by this code and its position in the
  * exchange is known exactly.
+ *
+ * adbd's wireless-debugging port does not start with TLS: the client sends a
+ * plaintext ADB CNXN, adbd answers A_STLS, the client answers A_STLS, and only
+ * then does the TLS handshake begin (AOSP adb protocol, "STLS"). A raw
+ * ClientHello is dropped unanswered — measured on the device 2026-12-03:
+ * 517-byte ClientHello → 0 bytes and a close; CNXN → STLS arg0=0x01000000.
+ * Build 222's probe skipped this preamble and so never reached TLS at all
+ * (probe_rx=0, probe_tx=233); the two CERTIFICATE_VERIFY_FAILED entries adbd
+ * logged at the same time were the real channel's connects. The driver now
+ * performs the preamble first. Preamble bytes are not counted in rx/tx, which
+ * describe the TLS exchange only.
  *
  * The earlier socket-based probe inferred "our certificate was presented" from
  * key-manager callbacks; in the field (build 219) it reported a pre-certificate
@@ -113,6 +133,8 @@ internal object AdbHandshakeDriver {
         var completed = false
         try {
             socket.soTimeout = timeoutMs
+            val answer = wire.adbPreamble()
+            if (answer != PREAMBLE_STLS) throw AdbPreambleException(answer)
             val engine = context.createSSLEngine(host, port).apply { useClientMode = true }
             wire.handshake(engine, timeoutMs)
             completed = true
@@ -156,6 +178,47 @@ internal object AdbHandshakeDriver {
         private var appIn: ByteBuffer = ByteBuffer.allocate(0)
         private val empty: ByteBuffer = ByteBuffer.allocate(0)
 
+        private var preamble: String? = null
+
+        /**
+         * Sends the plaintext ADB CNXN and, when adbd answers A_STLS, the
+         * client's own A_STLS, so the TLS handshake that follows is the one
+         * adbd actually runs. Returns adbd's answer as a token.
+         */
+        fun adbPreamble(): String {
+            output.write(adbMessage(A_CNXN, A_VERSION, MAX_PAYLOAD, CNXN_BANNER))
+            output.flush()
+            val header = ByteArray(ADB_HEADER_BYTES)
+            var read = 0
+            val answer = try {
+                while (read < header.size) {
+                    val n = input.read(header, read, header.size - read)
+                    if (n < 0) break
+                    read += n
+                }
+                if (read < header.size) {
+                    "eof"
+                } else {
+                    when (ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN).int) {
+                        A_STLS -> PREAMBLE_STLS
+                        A_AUTH -> "auth"
+                        A_CNXN -> "cnxn"
+                        else -> "other"
+                    }
+                }
+            } catch (e: SocketTimeoutException) {
+                "timeout"
+            } catch (e: java.io.IOException) {
+                "reset"
+            }
+            preamble = answer
+            if (answer == PREAMBLE_STLS) {
+                output.write(adbMessage(A_STLS, A_STLS_VERSION, 0, ByteArray(0)))
+                output.flush()
+            }
+            return answer
+        }
+
         fun trace() = AdbHandshakeTrace(
             rxBytes = rx,
             txBytes = tx,
@@ -164,6 +227,7 @@ internal object AdbHandshakeDriver {
             emptyCertificateFlight = emptyFlight,
             certificateDerBytes = keyManager.certificateDerBytes,
             rxBeforeChainServed = maxOf(rxAtServe, 0L),
+            preamble = preamble,
         )
 
         /** Remembers how much the server had sent when our chain was first taken. */
@@ -299,6 +363,30 @@ internal object AdbHandshakeDriver {
             rx += n
             return true
         }
+    }
+
+    /** adbd answered the CNXN with something other than A_STLS: TLS was never reached. */
+    class AdbPreambleException(val answer: String) : java.io.IOException("adb preamble answered: $answer")
+
+    const val PREAMBLE_STLS = "stls"
+    private const val ADB_HEADER_BYTES = 24
+    private const val A_CNXN = 0x4e584e43
+    private const val A_STLS = 0x534c5453
+    private const val A_AUTH = 0x48545541
+    private const val A_VERSION = 0x01000001
+    private const val A_STLS_VERSION = 0x01000000
+    private const val MAX_PAYLOAD = 1024 * 1024
+    private val CNXN_BANNER = "host::\u0000".toByteArray(Charsets.UTF_8)
+
+    /** One ADB message: six little-endian u32 header words, then the payload. */
+    private fun adbMessage(command: Int, arg0: Int, arg1: Int, data: ByteArray): ByteArray {
+        var check = 0
+        for (b in data) check += b.toInt() and 0xff
+        return ByteBuffer.allocate(ADB_HEADER_BYTES + data.size).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(command).putInt(arg0).putInt(arg1).putInt(data.size).putInt(check)
+            .putInt(command xor -1)
+            .put(data)
+            .array()
     }
 
     /**
