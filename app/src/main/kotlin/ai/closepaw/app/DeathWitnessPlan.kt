@@ -1,0 +1,466 @@
+package ai.closepaw.app
+
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+
+/** One trigger-context event in the death witness ring (design §3.1). */
+internal data class DeathRingEvent(
+    val atMs: Long,
+    val uptimeS: Long,
+    val kind: String,
+    val detail: String,
+)
+
+/** The two global settings read at the moment of death (design §3.2). */
+internal data class DeathSettings(
+    val adbWifiEnabled: String?,
+    val adbEnabled: String?,
+)
+
+/** Connectivity at the moment of death; [ssid] is null whenever it cannot be obtained. */
+internal data class DeathWifiState(
+    val connected: Boolean,
+    val transport: String?,
+    val ssid: String?,
+    val validated: Boolean?,
+)
+
+/** Post-recovery evidence merged into a snapshot (design §3.3). */
+internal data class DeathHarvest(
+    val harvestedAtMs: Long,
+    val logcatLines: List<String>,
+    val server: WitnessObs<WitnessProcess>,
+    val adbd: WitnessObs<WitnessProcess>,
+    val serverCgroup: String?,
+    val adbdCgroup: String?,
+    val wifiRecLines: List<String>,
+)
+
+/** A death snapshot: assembled at detection, completed by the post-recovery harvest. */
+internal data class DeathSnapshot(
+    val detectedAtMs: Long,
+    val detectedUptimeS: Long,
+    val lastServer: WitnessObs<WitnessProcess>,
+    val lastWatchdog: WitnessObs<WitnessProcess>,
+    val lastAdbd: WitnessObs<Int>,
+    val settingsNow: DeathSettings,
+    val wifiNow: DeathWifiState,
+    val ringTail: List<DeathRingEvent>,
+    val pendingHarvest: Boolean,
+    val harvest: DeathHarvest? = null,
+)
+
+/**
+ * Death-evidence witness W-3 (bundle B, 2026-12-03): the pure half. The app process
+ * survives the cgroup kill that takes the Shizuku server and adbd down together, so it
+ * keeps an event-driven ring of trigger context (network, settings writes, binder
+ * death), assembles a snapshot the moment the binder dies, and — once a shell surface
+ * returns — harvests the post-mortem evidence (logcat window, new identities and
+ * cgroups, dumpsys wifi rec window) into it. Observation only: nothing here feeds a
+ * heal decision. All parsing/assembly lives here so it is JVM-testable; the store and
+ * the Android wiring are thin shells around it.
+ */
+internal object DeathWitnessPlan {
+    const val KIND_WIFI_LOST = "net_wifi_lost"
+    const val KIND_WIFI_AVAILABLE = "net_wifi_available"
+    const val KIND_CELL_LOST = "net_cell_lost"
+    const val KIND_CELL_AVAILABLE = "net_cell_available"
+    const val KIND_SETTING_ADB_WIFI = "setting_adb_wifi"
+    const val KIND_SETTING_ADB_ENABLED = "setting_adb_enabled"
+    const val KIND_BINDER_DEAD = "binder_dead"
+    const val KIND_BINDER_ALIVE = "binder_alive"
+    const val KIND_SERVER_IDENTITY = "server_identity"
+    const val KIND_WATCHDOG_IDENTITY = "watchdog_identity"
+    const val KIND_ADBD_IDENTITY = "adbd_identity"
+
+    const val ADB_ENABLED_KEY = "adb_enabled"
+
+    /** Ring tail kept in a snapshot: the 10 minutes before death, at most 100 events. */
+    const val RING_TAIL_WINDOW_MS = 10 * 60_000L
+    const val RING_TAIL_MAX_EVENTS = 100
+
+    const val EVENTS_MAX_BYTES = 128 * 1024
+    const val EVENTS_KEEP_BYTES = 64 * 1024
+    const val SNAPSHOTS_KEPT = 3
+
+    const val HARVEST_LOGCAT_MAX_LINES = 200
+    const val HARVEST_LOGCAT_MAX_BYTES = 64 * 1024
+    const val HARVEST_WIFI_MAX_LINES = 200
+    /** Logcat is harvested from 5 minutes before death; wifi recs from ±15 minutes. */
+    const val HARVEST_LOGCAT_BEFORE_MS = 5 * 60_000L
+    const val HARVEST_WIFI_WINDOW_MS = 15 * 60_000L
+
+    const val STAGE_DIR = "/data/local/tmp/closepaw-death-witness"
+
+    private const val SECTION_LOGCAT = "===DEATH_LOGCAT==="
+    private const val SECTION_IDENT = "===DEATH_IDENT==="
+    private const val SECTION_WIFI = "===DEATH_WIFI==="
+
+    // ---- Ring events: JSONL encode/decode ------------------------------------
+
+    fun encodeEvent(event: DeathRingEvent): String = buildJsonObject {
+        put("at", Instant.ofEpochMilli(event.atMs).atZone(JST).format(LINE_TIME_FORMAT))
+        put("atMs", event.atMs)
+        put("uptimeS", event.uptimeS)
+        put("kind", event.kind)
+        put("detail", event.detail)
+    }.toString()
+
+    /** Decodes one ring line; null when malformed (a corrupt line never poisons the ring). */
+    fun decodeEvent(line: String): DeathRingEvent? {
+        val root = try {
+            Json.parseToJsonElement(line).jsonObject
+        } catch (e: Exception) {
+            return null
+        }
+        val atMs = root["atMs"]?.jsonPrimitive?.longOrNull ?: return null
+        val kind = root["kind"]?.jsonPrimitive?.contentOrNull ?: return null
+        return DeathRingEvent(
+            atMs = atMs,
+            uptimeS = root["uptimeS"]?.jsonPrimitive?.longOrNull ?: 0L,
+            kind = kind,
+            detail = root["detail"]?.jsonPrimitive?.contentOrNull ?: "",
+        )
+    }
+
+    fun decodeEvents(text: String): List<DeathRingEvent> =
+        text.lineSequence().mapNotNull { line -> line.takeIf { it.isNotBlank() }?.let { decodeEvent(it) } }.toList()
+
+    /**
+     * The W-2 trim policy, sized for the ring: once [bytes] passes [maxBytes], keep the
+     * newest [keepBytes], aligned forward to a line boundary so no partial line survives.
+     */
+    fun trimmedBytes(bytes: ByteArray, maxBytes: Int = EVENTS_MAX_BYTES, keepBytes: Int = EVENTS_KEEP_BYTES): ByteArray {
+        if (bytes.size <= maxBytes) return bytes
+        var start = bytes.size - keepBytes
+        while (start < bytes.size && bytes[start] != NEWLINE) start++
+        if (start < bytes.size) start++
+        return bytes.copyOfRange(start, bytes.size)
+    }
+
+    // ---- Snapshot assembly / encode / decode ---------------------------------
+
+    /** Events in [death − 10 min, death], newest last, capped at [RING_TAIL_MAX_EVENTS]. */
+    fun ringTail(ring: List<DeathRingEvent>, detectedAtMs: Long): List<DeathRingEvent> =
+        ring.filter { it.atMs in (detectedAtMs - RING_TAIL_WINDOW_MS)..detectedAtMs }
+            .takeLast(RING_TAIL_MAX_EVENTS)
+
+    fun assemble(
+        detectedAtMs: Long,
+        detectedUptimeS: Long,
+        lastSeen: WitnessRecord,
+        settings: DeathSettings,
+        wifi: DeathWifiState,
+        ring: List<DeathRingEvent>,
+    ): DeathSnapshot = DeathSnapshot(
+        detectedAtMs = detectedAtMs,
+        detectedUptimeS = detectedUptimeS,
+        lastServer = lastSeen.server,
+        lastWatchdog = lastSeen.watchdog,
+        lastAdbd = lastSeen.adbd,
+        settingsNow = settings,
+        wifiNow = wifi,
+        ringTail = ringTail(ring, detectedAtMs),
+        pendingHarvest = true,
+    )
+
+    fun completeHarvest(snapshot: DeathSnapshot, harvest: DeathHarvest): DeathSnapshot =
+        snapshot.copy(pendingHarvest = false, harvest = harvest)
+
+    fun encodeSnapshot(snapshot: DeathSnapshot): String = buildJsonObject {
+        put("detectedAtMs", snapshot.detectedAtMs)
+        put("detectedUptimeS", snapshot.detectedUptimeS)
+        put("lastServer", encodeProcessObs(snapshot.lastServer))
+        put("lastWatchdog", encodeProcessObs(snapshot.lastWatchdog))
+        put("lastAdbd", encodePidObs(snapshot.lastAdbd))
+        put("settingsNow", buildJsonObject {
+            put("adbWifiEnabled", snapshot.settingsNow.adbWifiEnabled?.let(::JsonPrimitive) ?: JsonNull)
+            put("adbEnabled", snapshot.settingsNow.adbEnabled?.let(::JsonPrimitive) ?: JsonNull)
+        })
+        put("wifiNow", buildJsonObject {
+            put("connected", snapshot.wifiNow.connected)
+            put("transport", snapshot.wifiNow.transport?.let(::JsonPrimitive) ?: JsonNull)
+            put("ssid", snapshot.wifiNow.ssid?.let(::JsonPrimitive) ?: JsonNull)
+            put("validated", snapshot.wifiNow.validated?.let(::JsonPrimitive) ?: JsonNull)
+        })
+        put("ringTail", kotlinx.serialization.json.JsonArray(snapshot.ringTail.map { Json.parseToJsonElement(encodeEvent(it)) }))
+        put("pendingHarvest", snapshot.pendingHarvest)
+        put("harvest", snapshot.harvest?.let { encodeHarvest(it) } ?: JsonNull)
+    }.toString()
+
+    /** Decodes a stored snapshot; null when the text is not a snapshot object at all. */
+    fun decodeSnapshot(text: String?): DeathSnapshot? {
+        if (text.isNullOrBlank()) return null
+        val root = try {
+            Json.parseToJsonElement(text).jsonObject
+        } catch (e: Exception) {
+            return null
+        }
+        val detectedAtMs = root["detectedAtMs"]?.jsonPrimitive?.longOrNull ?: return null
+        val settings = root["settingsNow"] as? JsonObject
+        val wifi = root["wifiNow"] as? JsonObject
+        val tail = (root["ringTail"] as? kotlinx.serialization.json.JsonArray)?.mapNotNull {
+            decodeEvent(it.toString())
+        } ?: emptyList()
+        return DeathSnapshot(
+            detectedAtMs = detectedAtMs,
+            detectedUptimeS = root["detectedUptimeS"]?.jsonPrimitive?.longOrNull ?: 0L,
+            lastServer = decodeProcessObs(root["lastServer"]),
+            lastWatchdog = decodeProcessObs(root["lastWatchdog"]),
+            lastAdbd = decodePidObs(root["lastAdbd"]),
+            settingsNow = DeathSettings(
+                adbWifiEnabled = settings?.get("adbWifiEnabled")?.jsonPrimitive?.contentOrNull,
+                adbEnabled = settings?.get("adbEnabled")?.jsonPrimitive?.contentOrNull,
+            ),
+            wifiNow = DeathWifiState(
+                connected = wifi?.get("connected")?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false,
+                transport = wifi?.get("transport")?.jsonPrimitive?.contentOrNull,
+                ssid = wifi?.get("ssid")?.jsonPrimitive?.contentOrNull,
+                validated = wifi?.get("validated")?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull(),
+            ),
+            ringTail = tail,
+            pendingHarvest = root["pendingHarvest"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: true,
+            harvest = (root["harvest"] as? JsonObject)?.let { decodeHarvest(it) },
+        )
+    }
+
+    private fun encodeHarvest(harvest: DeathHarvest): JsonObject = buildJsonObject {
+        put("harvestedAtMs", harvest.harvestedAtMs)
+        put("logcatLines", kotlinx.serialization.json.JsonArray(harvest.logcatLines.map(::JsonPrimitive)))
+        put("server", encodeProcessObs(harvest.server))
+        put("adbd", encodeProcessObs(harvest.adbd))
+        put("serverCgroup", harvest.serverCgroup?.let(::JsonPrimitive) ?: JsonNull)
+        put("adbdCgroup", harvest.adbdCgroup?.let(::JsonPrimitive) ?: JsonNull)
+        put("wifiRecLines", kotlinx.serialization.json.JsonArray(harvest.wifiRecLines.map(::JsonPrimitive)))
+    }
+
+    private fun decodeHarvest(obj: JsonObject): DeathHarvest? {
+        val harvestedAtMs = obj["harvestedAtMs"]?.jsonPrimitive?.longOrNull ?: return null
+        fun lines(key: String): List<String> =
+            (obj[key] as? kotlinx.serialization.json.JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
+        return DeathHarvest(
+            harvestedAtMs = harvestedAtMs,
+            logcatLines = lines("logcatLines"),
+            server = decodeProcessObs(obj["server"]),
+            adbd = decodeProcessObs(obj["adbd"]),
+            serverCgroup = obj["serverCgroup"]?.jsonPrimitive?.contentOrNull,
+            adbdCgroup = obj["adbdCgroup"]?.jsonPrimitive?.contentOrNull,
+            wifiRecLines = lines("wifiRecLines"),
+        )
+    }
+
+    // ---- Retention -------------------------------------------------------------
+
+    fun snapshotFileName(detectedAtMs: Long): String = "snapshot-$detectedAtMs.json"
+
+    fun parseSnapshotFileName(name: String): Long? =
+        name.removePrefix("snapshot-").removeSuffix(".json")
+            .takeIf { name.startsWith("snapshot-") && name.endsWith(".json") }
+            ?.toLongOrNull()
+
+    /** File names to delete so only the newest [SNAPSHOTS_KEPT] snapshots remain. */
+    fun snapshotsToDelete(fileNames: List<String>): List<String> {
+        val stamped = fileNames.mapNotNull { name -> parseSnapshotFileName(name)?.let { name to it } }
+        return stamped.sortedByDescending { it.second }
+            .drop(SNAPSHOTS_KEPT).map { it.first }
+    }
+
+    // ---- Post-recovery harvest --------------------------------------------------
+
+    /**
+     * One shell pass harvesting everything §3.3 asks for, in three marker sections.
+     * Logcat is cut by timestamp (threadtime) and filtered to adbd / AdbDebuggingManager
+     * / Shizuku / wifi lines on-device; the identity section re-reads server and adbd
+     * pid + startTicks + their cgroup v2 lines; the wifi section carries the day's
+     * `rec[` lines, windowed by [parseHarvest].
+     */
+    fun buildHarvestCommand(deathAtMs: Long): String {
+        val logcatFrom = Instant.ofEpochMilli(deathAtMs - HARVEST_LOGCAT_BEFORE_MS)
+            .atZone(JST).format(LOGCAT_TIME_FORMAT)
+        return "echo $SECTION_LOGCAT; " +
+            "logcat -d -v threadtime -T \"$logcatFrom\" 2>/dev/null | " +
+            "grep -iE 'adbd|AdbDebuggingManager|shizuku|wifi' | tail -n $HARVEST_LOGCAT_MAX_LINES; " +
+            "echo $SECTION_IDENT; " +
+            "sp=\$(pidof shizuku_server 2>/dev/null | cut -d' ' -f1); " +
+            "case \"\$sp\" in ''|0|*[!0-9]*) sp=;; esac; " +
+            "st=; sc=; if [ -n \"\$sp\" ]; then " +
+            "st=\$(sed -n 's/^.*) //p' \"/proc/\$sp/stat\" 2>/dev/null | awk '{print \$20}'); " +
+            "case \"\$st\" in ''|*[!0-9]*) st=;; esac; " +
+            "sc=\$(grep '^0::' \"/proc/\$sp/cgroup\" 2>/dev/null | head -n 1); fi; " +
+            "ap=\$(pidof adbd 2>/dev/null | cut -d' ' -f1); " +
+            "case \"\$ap\" in ''|0|*[!0-9]*) ap=;; esac; " +
+            "at=; ac=; if [ -n \"\$ap\" ]; then " +
+            "at=\$(sed -n 's/^.*) //p' \"/proc/\$ap/stat\" 2>/dev/null | awk '{print \$20}'); " +
+            "case \"\$at\" in ''|*[!0-9]*) at=;; esac; " +
+            "ac=\$(grep '^0::' \"/proc/\$ap/cgroup\" 2>/dev/null | head -n 1); fi; " +
+            "echo \"srv=\$sp:\$st cg=\$sc\"; echo \"adbd=\$ap:\$at cg=\$ac\"; " +
+            "echo $SECTION_WIFI; " +
+            "dumpsys wifi 2>/dev/null | grep 'rec\\[' | tail -n 400"
+    }
+
+    /**
+     * Parses [buildHarvestCommand] output. Wifi rec lines are windowed to death ±15 min
+     * by their embedded "MM-dd HH:mm:ss" stamp (lexicographic on the zero-padded stamp);
+     * a rec line without a parseable stamp is kept — bounded by the line cap — rather
+     * than silently dropped. Null when the section markers are missing entirely.
+     */
+    fun parseHarvest(output: String, deathAtMs: Long, harvestedAtMs: Long): DeathHarvest? {
+        val sections = linkedMapOf<String, MutableList<String>>()
+        var current: MutableList<String>? = null
+        for (raw in output.lineSequence()) {
+            val line = raw.trimEnd()
+            when (line.trim()) {
+                SECTION_LOGCAT, SECTION_IDENT, SECTION_WIFI -> {
+                    current = sections.getOrPut(line.trim()) { mutableListOf() }
+                }
+                else -> current?.add(line)
+            }
+        }
+        if (sections.keys.none { it == SECTION_IDENT }) return null
+        val logcat = capLines(sections[SECTION_LOGCAT] ?: emptyList(), HARVEST_LOGCAT_MAX_LINES, HARVEST_LOGCAT_MAX_BYTES)
+        var server: WitnessObs<WitnessProcess> = WitnessObs.Unobserved
+        var adbd: WitnessObs<WitnessProcess> = WitnessObs.Unobserved
+        var serverCgroup: String? = null
+        var adbdCgroup: String? = null
+        for (line in sections[SECTION_IDENT] ?: emptyList()) {
+            val trimmed = line.trim()
+            when {
+                trimmed.startsWith("srv=") -> {
+                    server = parseProcessToken(trimmed.removePrefix("srv=").substringBefore(' '))
+                    serverCgroup = trimmed.substringAfter(" cg=", "").ifEmpty { null }
+                }
+                trimmed.startsWith("adbd=") -> {
+                    adbd = parseProcessToken(trimmed.removePrefix("adbd=").substringBefore(' '))
+                    adbdCgroup = trimmed.substringAfter(" cg=", "").ifEmpty { null }
+                }
+            }
+        }
+        val windowStart = Instant.ofEpochMilli(deathAtMs - HARVEST_WIFI_WINDOW_MS).atZone(JST).format(REC_STAMP_FORMAT)
+        val windowEnd = Instant.ofEpochMilli(deathAtMs + HARVEST_WIFI_WINDOW_MS).atZone(JST).format(REC_STAMP_FORMAT)
+        val wifi = (sections[SECTION_WIFI] ?: emptyList()).filter { line ->
+            val stamp = REC_STAMP_REGEX.find(line)?.value ?: return@filter true
+            stamp in windowStart..windowEnd
+        }.takeLast(HARVEST_WIFI_MAX_LINES)
+        return DeathHarvest(
+            harvestedAtMs = harvestedAtMs,
+            logcatLines = logcat,
+            server = server,
+            adbd = adbd,
+            serverCgroup = serverCgroup,
+            adbdCgroup = adbdCgroup,
+            wifiRecLines = wifi,
+        )
+    }
+
+    private fun parseProcessToken(value: String): WitnessObs<WitnessProcess> {
+        val pidPart = value.substringBefore(':')
+        if (pidPart.isEmpty()) return WitnessObs.Absent
+        val pid = pidPart.toIntOrNull()?.takeIf { it > 0 } ?: return WitnessObs.Unobserved
+        val ticks = value.substringAfter(':', "").toLongOrNull()?.takeIf { it >= 0 }
+            ?: return WitnessObs.Unobserved
+        return WitnessObs.Seen(WitnessProcess(pid, ticks))
+    }
+
+    private fun capLines(lines: List<String>, maxLines: Int, maxBytes: Int): List<String> {
+        val tail = lines.takeLast(maxLines)
+        var bytes = 0
+        val kept = mutableListOf<String>()
+        for (line in tail.asReversed()) {
+            bytes += line.toByteArray(Charsets.UTF_8).size + 1
+            if (bytes > maxBytes) break
+            kept += line
+        }
+        return kept.asReversed()
+    }
+
+    /**
+     * Stages a completed snapshot where the VM can collect it over adb. The app cannot
+     * cp its private files through the shell surface (different uid), so the snapshot
+     * JSON travels inside the command itself, base64-encoded (shell-safe alphabet, no
+     * quoting hazards), and is decoded on-device into [STAGE_DIR].
+     */
+    fun buildStageCommand(base64Snapshot: String, detectedAtMs: Long): String {
+        require(base64Snapshot.matches(Regex("[A-Za-z0-9+/=]+")))
+        return "mkdir -p $STAGE_DIR && printf %s '$base64Snapshot' | base64 -d > " +
+            "$STAGE_DIR/${snapshotFileName(detectedAtMs)}"
+    }
+
+    // ---- WitnessObs JSON (same shapes as IdentityWitnessPlan) -------------------
+
+    private fun encodeProcessObs(obs: WitnessObs<WitnessProcess>): JsonObject = buildJsonObject {
+        when (obs) {
+            is WitnessObs.Seen -> {
+                put("state", "seen")
+                put("value", buildJsonObject {
+                    put("pid", obs.value.pid)
+                    put("startTicks", obs.value.startTicks)
+                })
+            }
+            WitnessObs.Absent -> put("state", "absent")
+            WitnessObs.Unobserved -> put("state", "unobserved")
+        }
+    }
+
+    private fun encodePidObs(obs: WitnessObs<Int>): JsonObject = buildJsonObject {
+        when (obs) {
+            is WitnessObs.Seen -> {
+                put("state", "seen")
+                put("value", buildJsonObject { put("pid", obs.value) })
+            }
+            WitnessObs.Absent -> put("state", "absent")
+            WitnessObs.Unobserved -> put("state", "unobserved")
+        }
+    }
+
+    private fun decodeProcessObs(element: JsonElement?): WitnessObs<WitnessProcess> {
+        val obj = element as? JsonObject ?: return WitnessObs.Unobserved
+        return when (obj["state"]?.jsonPrimitive?.contentOrNull) {
+            "seen" -> {
+                val value = obj["value"] as? JsonObject ?: return WitnessObs.Unobserved
+                val pid = value["pid"]?.jsonPrimitive?.longOrNull
+                    ?.takeIf { it > 0 && it <= Int.MAX_VALUE }?.toInt()
+                val ticks = value["startTicks"]?.jsonPrimitive?.longOrNull?.takeIf { it >= 0 }
+                if (pid != null && ticks != null) {
+                    WitnessObs.Seen(WitnessProcess(pid, ticks))
+                } else {
+                    WitnessObs.Unobserved
+                }
+            }
+            "absent" -> WitnessObs.Absent
+            else -> WitnessObs.Unobserved
+        }
+    }
+
+    private fun decodePidObs(element: JsonElement?): WitnessObs<Int> {
+        val obj = element as? JsonObject ?: return WitnessObs.Unobserved
+        return when (obj["state"]?.jsonPrimitive?.contentOrNull) {
+            "seen" -> {
+                val value = obj["value"] as? JsonObject ?: return WitnessObs.Unobserved
+                value["pid"]?.jsonPrimitive?.longOrNull
+                    ?.takeIf { it > 0 && it <= Int.MAX_VALUE }?.toInt()
+                    ?.let { WitnessObs.Seen(it) } ?: WitnessObs.Unobserved
+            }
+            "absent" -> WitnessObs.Absent
+            else -> WitnessObs.Unobserved
+        }
+    }
+
+    private const val NEWLINE = '\n'.code.toByte()
+    private val JST: ZoneId = ZoneId.of("Asia/Tokyo")
+    private val LINE_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ISO_OFFSET_DATE_TIME
+    private val LOGCAT_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss.SSS")
+    private val REC_STAMP_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss")
+    private val REC_STAMP_REGEX = Regex("""\d{2}-\d{2} \d{2}:\d{2}:\d{2}""")
+}

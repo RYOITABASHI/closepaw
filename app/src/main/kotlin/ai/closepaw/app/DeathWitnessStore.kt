@@ -1,0 +1,114 @@
+package ai.closepaw.app
+
+import android.content.Context
+import android.util.Log
+import java.io.File
+import java.io.FileOutputStream
+
+/**
+ * Durable home of the death witness (bundle B W-3, 2026-12-03): the trigger-context
+ * ring plus death snapshots, in app-private files, following the [IdentityWitnessStore]
+ * idiom (temp + fsync + rename, bounded trims). All calls are synchronous file I/O and
+ * belong on an I/O dispatcher; the maintenance scope already runs there.
+ */
+internal class DeathWitnessStore(context: Context) {
+    private val dir = File(context.filesDir, DIR_NAME).apply { mkdirs() }
+    private val eventsFile = File(dir, EVENTS_NAME)
+
+    /** Appends one batch of ring events, fsyncs, then trims to the ring bound. */
+    @Synchronized
+    fun appendEvents(events: List<DeathRingEvent>) {
+        if (events.isEmpty()) return
+        try {
+            FileOutputStream(eventsFile, true).use { out ->
+                for (event in events) {
+                    out.write((DeathWitnessPlan.encodeEvent(event) + "\n").toByteArray(Charsets.UTF_8))
+                }
+                out.fd.sync()
+            }
+            trimEvents()
+        } catch (e: Exception) {
+            Log.w(TAG, "Death witness events write failed: ${e.javaClass.simpleName}")
+        }
+    }
+
+    /** The full ring as stored (bounded at [DeathWitnessPlan.EVENTS_MAX_BYTES]). */
+    @Synchronized
+    fun readEvents(): List<DeathRingEvent> = try {
+        eventsFile.takeIf { it.isFile }?.let { DeathWitnessPlan.decodeEvents(it.readText()) } ?: emptyList()
+    } catch (e: Exception) {
+        Log.w(TAG, "Death witness events read failed: ${e.javaClass.simpleName}")
+        emptyList()
+    }
+
+    /** Once the ring passes the max, it is rewritten to its newest keep-bytes. */
+    private fun trimEvents() {
+        if (eventsFile.length() <= DeathWitnessPlan.EVENTS_MAX_BYTES) return
+        val trimmed = DeathWitnessPlan.trimmedBytes(eventsFile.readBytes())
+        writeAtomically(eventsFile, String(trimmed, Charsets.UTF_8))
+    }
+
+    /** Persists [snapshot] atomically, then enforces the newest-3 retention. */
+    @Synchronized
+    fun saveSnapshot(snapshot: DeathSnapshot) {
+        try {
+            writeAtomically(
+                File(dir, DeathWitnessPlan.snapshotFileName(snapshot.detectedAtMs)),
+                DeathWitnessPlan.encodeSnapshot(snapshot),
+            )
+            enforceRetention()
+        } catch (e: Exception) {
+            Log.w(TAG, "Death witness snapshot write failed: ${e.javaClass.simpleName}")
+        }
+    }
+
+    /** All stored snapshots, oldest first; corrupt files are skipped, never fatal. */
+    @Synchronized
+    fun loadSnapshots(): List<DeathSnapshot> {
+        val names = dir.list()?.toList() ?: return emptyList()
+        return names.mapNotNull { name ->
+            DeathWitnessPlan.parseSnapshotFileName(name)?.let { name }
+        }.mapNotNull { name ->
+            try {
+                DeathWitnessPlan.decodeSnapshot(File(dir, name).readText())
+            } catch (e: Exception) {
+                Log.w(TAG, "Death witness snapshot read failed: ${e.javaClass.simpleName}")
+                null
+            }
+        }.sortedBy { it.detectedAtMs }
+    }
+
+    /** Snapshots still awaiting their post-recovery harvest, oldest first. */
+    fun pendingSnapshots(): List<DeathSnapshot> = loadSnapshots().filter { it.pendingHarvest }
+
+    private fun enforceRetention() {
+        val names = dir.list()?.toList() ?: return
+        for (name in DeathWitnessPlan.snapshotsToDelete(names)) {
+            try {
+                File(dir, name).delete()
+            } catch (e: Exception) {
+                Log.w(TAG, "Death witness snapshot delete failed: ${e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    /** Temp file + fsync + rename in the same directory, the IdentityWitnessStore idiom. */
+    private fun writeAtomically(target: File, text: String) {
+        val temp = File.createTempFile(target.name, ".tmp", dir)
+        try {
+            FileOutputStream(temp).use {
+                it.write(text.toByteArray(Charsets.UTF_8))
+                it.fd.sync()
+            }
+            check(temp.renameTo(target)) { "rename failed" }
+        } finally {
+            temp.delete()
+        }
+    }
+
+    companion object {
+        private const val TAG = "ClosePawDeathWitness"
+        private const val DIR_NAME = "death_witness"
+        private const val EVENTS_NAME = "events.jsonl"
+    }
+}
