@@ -64,4 +64,11 @@ class McpCredentialPolicyTest {
         assertFalse(McpCredentialPolicy.isTrustedCaller(10_056))
         assertFalse(McpCredentialPolicy.isTrustedCaller(-2000))
     }
+
+    @Test fun tokenDecisionToStringDoesNotLeakTheToken() {
+        val decision = McpCredentialPolicy.decide(2000, "/token", { true }, { token })
+        assertTrue(decision is McpCredentialPolicy.Decision.Token)
+        assertFalse(decision.toString().contains(token))
+        assertFalse(McpCredentialPolicy.Decision.Token(token).toString().contains(token))
+    }
 }

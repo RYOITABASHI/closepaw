@@ -54,6 +54,11 @@ agent with an adb route can recover a lost credential file with no owner action:
 
     adb shell content query --uri content://ai.closepaw.mcpcredential/token
 
+- "Shell" (uid 2000) is a set of principals, not only the adb operator: the adb operator; any app
+  the owner authorised in Shizuku (the Shizuku server transacts as uid 2000); on-device
+  wireless-adb clients (e.g. LADB, Termux adb to localhost) once paired. Root (app id 0) and shell
+  in every Android user (`uid % 100000 == 2000`) are also admitted. The provider's `call()`
+  (`selfRestart` / start authorisation) is reachable by the same set.
 - Any other caller uid: `SecurityException`; the token store is not touched.
 - MCP disabled, or no token yet: zero rows. The provider never creates or regenerates a token,
   so reading it never invalidates a running client.
