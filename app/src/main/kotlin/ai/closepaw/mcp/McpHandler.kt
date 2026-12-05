@@ -1,5 +1,7 @@
 package ai.closepaw.mcp
 
+import ai.closepaw.app.CoordinatorOperationKind
+import ai.closepaw.app.CoordinatorOperationTools
 import ai.closepaw.platform.virtualdisplay.SecondChannelPolicy
 import ai.closepaw.platform.virtualdisplay.VdInputChannelState
 import java.util.UUID
@@ -534,9 +536,52 @@ class McpHandler(
                 }
             })
         }
-        private val TYPED_OP_NAMES = setOf("secure_setting", "read_logcat", "capture_screen", "get_ui_tree", "stop_all")
+        private val TYPED_OP_NAMES = setOf(
+            "secure_setting", "read_logcat", "capture_screen", "get_ui_tree", "stop_all",
+            CoordinatorOperationTools.APPLY, CoordinatorOperationTools.QUERY,
+        )
+
+        private fun coordinatorTool(apply: Boolean) = buildJsonObject {
+            put("name", if (apply) CoordinatorOperationTools.APPLY else CoordinatorOperationTools.QUERY)
+            put(
+                "description",
+                if (apply) "Queues a typed Shizuku recovery operation. Poll device_operation for its durable result."
+                else "Returns the durable operation record and current coordinator generation.",
+            )
+            putJsonObject("inputSchema") {
+                put("type", "object")
+                putJsonObject("properties") {
+                    putJsonObject("operation_id") {
+                        put("type", "string")
+                        put("pattern", "^op-[0-9a-fA-F]{20}$")
+                    }
+                    if (apply) {
+                        putJsonObject("expected_generation") {
+                            put("type", "integer")
+                            put("minimum", 0)
+                        }
+                        putJsonObject("operation") {
+                            put("type", "string")
+                            putJsonArray("enum") {
+                                CoordinatorOperationKind.entries.forEach { add(JsonPrimitive(it.wire)) }
+                            }
+                        }
+                    }
+                }
+                putJsonArray("required") {
+                    add(JsonPrimitive("operation_id"))
+                    if (apply) {
+                        add(JsonPrimitive("expected_generation"))
+                        add(JsonPrimitive("operation"))
+                    }
+                }
+                put("additionalProperties", false)
+            }
+        }
 
         private val TYPED_OP_TOOLS = buildJsonArray {
+            add(coordinatorTool(apply = true))
+            add(coordinatorTool(apply = false))
             add(buildJsonObject {
                 put("name", "secure_setting")
                 put("description", "Reads or writes an allowlisted Android setting.")

@@ -30,10 +30,16 @@ class McpTypedOpsTest {
         val headers = session(handler)
         val tools = result(handler.handle(request("tools/list", headers))).getValue("tools").jsonArray
             .associateBy { it.jsonObject.getValue("name").jsonPrimitive.content }
-        for (name in listOf("secure_setting", "read_logcat", "capture_screen", "get_ui_tree")) {
+        for (name in listOf(
+            "secure_setting", "read_logcat", "capture_screen", "get_ui_tree", "coordinator_apply", "device_operation",
+        )) {
             val schema = tools.getValue(name).jsonObject.getValue("inputSchema").jsonObject
             assertEquals(JsonPrimitive(false), schema["additionalProperties"])
         }
+        val apply = tools.getValue("coordinator_apply").jsonObject.getValue("inputSchema").jsonObject
+        assertEquals(setOf("operation_id", "expected_generation", "operation"), required(apply))
+        val query = tools.getValue("device_operation").jsonObject.getValue("inputSchema").jsonObject
+        assertEquals(setOf("operation_id"), required(query))
         val secure = tools.getValue("secure_setting").jsonObject.getValue("inputSchema").jsonObject
         val key = secure.getValue("properties").jsonObject.getValue("key").jsonObject
         assertEquals(listOf("enabled_accessibility_services", "accessibility_enabled", "private_dns_mode", "private_dns_specifier", "adb_wifi_enabled"),
