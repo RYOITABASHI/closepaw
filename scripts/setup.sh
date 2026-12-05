@@ -134,32 +134,13 @@ log "Installing APK..."
 adb install -r "$APK_PATH" || err "Installation failed"
 ok "APK installed successfully"
 
-# 5. Ensure Shizuku server is running
-#    Wireless-ADB self-pair (and the in-band Shizuku UserService transport) both need the
-#    privileged shell-uid binder published by `shizuku_server`. The Shizuku APP (UI) being
-#    installed is not the same as the server running — after a reboot, after `adb install -r`
-#    that drops the cached binder, or any time the user opens the Shizuku app and sees
-#    "Shizuku is not running", the server is dead until restarted via the standard start.sh.
+# 5. Report Shizuku state. Recovery writers are owned by the on-device coordinator.
 log "Checking Shizuku server..."
-SHIZUKU_PKG="moe.shizuku.privileged.api"
-SHIZUKU_PID=$(adb shell pidof shizuku_server 2>/dev/null | tr -d '\r ')
+SHIZUKU_PID=$(adb shell pidof shizuku_server 2>/dev/null | tr -d '\r')
 if [[ -n "$SHIZUKU_PID" ]]; then
-    ok "Shizuku server already running (pid $SHIZUKU_PID)"
+    ok "Shizuku server detected (pid $SHIZUKU_PID)"
 else
-    SHIZUKU_START="/sdcard/Android/data/${SHIZUKU_PKG}/start.sh"
-    if adb shell "[ -f $SHIZUKU_START ]" 2>/dev/null; then
-        log "Starting Shizuku server via $SHIZUKU_START..."
-        adb shell "sh $SHIZUKU_START" >/dev/null 2>&1 || true
-        sleep 2
-        SHIZUKU_PID=$(adb shell pidof shizuku_server 2>/dev/null | tr -d '\r ')
-        if [[ -n "$SHIZUKU_PID" ]]; then
-            ok "Shizuku server started (pid $SHIZUKU_PID)"
-        else
-            warn "start.sh ran but shizuku_server is still not detected. Open the Shizuku app and start it manually before invoking debug-run.sh."
-        fi
-    else
-        warn "Shizuku not installed (no $SHIZUKU_START). Install Shizuku from Play Store / GitHub and start it before browser_script will work."
-    fi
+    warn "Shizuku server is not running. Use the on-device coordinator, or start Shizuku in a maintenance window with automatic writers quiesced."
 fi
 
 # Verify ClosePaw has Shizuku's signature permission (granted via Shizuku UI, not pm grant).

@@ -1,5 +1,7 @@
 package ai.closepaw.mcp
 
+import ai.closepaw.app.CoordinatorOperationKind
+import ai.closepaw.app.CoordinatorOperationTools
 import ai.closepaw.platform.virtualdisplay.SecondChannelPolicy
 import ai.closepaw.platform.virtualdisplay.VdInputChannelState
 import java.util.UUID
@@ -25,6 +27,7 @@ data class McpHttpRequest(
     val path: String,
     val headers: Map<String, String>,
     val body: String,
+    val loopbackPeer: Boolean = false,
 )
 
 /** [body] null = no body (202 / DELETE). Always JSON when present. */
@@ -143,14 +146,19 @@ class McpHandler(
             return jsonResponse(400, rpcError(msg?.get("id") ?: JsonNull, INVALID_REQUEST, "invalid JSON-RPC request"))
         }
         return try {
-            dispatch(msg, method, req.headers)
+            dispatch(msg, method, req.headers, req.loopbackPeer)
         } catch (e: Exception) {
             audit("mcp method=$method outcome=internal_error(${e.javaClass.simpleName})")
             jsonResponse(500, rpcError(msg["id"] ?: JsonNull, INTERNAL_ERROR, "internal error"))
         }
     }
 
-    private fun dispatch(msg: JsonObject, method: String, headers: Map<String, String>): McpHttpResponse {
+    private fun dispatch(
+        msg: JsonObject,
+        method: String,
+        headers: Map<String, String>,
+        loopbackPeer: Boolean,
+    ): McpHttpResponse {
         val id = msg["id"] ?: JsonNull
         val isNotification = !msg.containsKey("id")
         val params = msg["params"] as? JsonObject
@@ -195,6 +203,12 @@ class McpHandler(
                 if (name == null || name !in toolNames) {
                     audit("mcp tool=${sanitize(name)} handle=- outcome=unknown_tool")
                     return jsonResponse(200, rpcError(id, INVALID_PARAMS, "unknown tool: ${sanitize(name)}"))
+                }
+                if ((name == CoordinatorOperationTools.APPLY || name == CoordinatorOperationTools.QUERY) &&
+                    !loopbackPeer
+                ) {
+                    audit("mcp tool=$name handle=- outcome=loopback_required")
+                    return jsonResponse(403, rpcError(id, INVALID_REQUEST, "coordinator requires device loopback"))
                 }
                 val arguments = params?.get("arguments")
                 if (name == TOOL_SELF_UPDATE && arguments != null && arguments !is JsonObject) {
@@ -534,9 +548,52 @@ class McpHandler(
                 }
             })
         }
-        private val TYPED_OP_NAMES = setOf("secure_setting", "read_logcat", "capture_screen", "get_ui_tree", "stop_all")
+        private val TYPED_OP_NAMES = setOf(
+            "secure_setting", "read_logcat", "capture_screen", "get_ui_tree", "stop_all",
+            CoordinatorOperationTools.APPLY, CoordinatorOperationTools.QUERY,
+        )
+
+        private fun coordinatorTool(apply: Boolean) = buildJsonObject {
+            put("name", if (apply) CoordinatorOperationTools.APPLY else CoordinatorOperationTools.QUERY)
+            put(
+                "description",
+                if (apply) "Queues a typed Shizuku recovery operation. Poll device_operation for its durable result."
+                else "Returns the durable operation record and current coordinator generation.",
+            )
+            putJsonObject("inputSchema") {
+                put("type", "object")
+                putJsonObject("properties") {
+                    putJsonObject("operation_id") {
+                        put("type", "string")
+                        put("pattern", "^op-[0-9a-fA-F]{20}$")
+                    }
+                    if (apply) {
+                        putJsonObject("expected_generation") {
+                            put("type", "integer")
+                            put("minimum", 0)
+                        }
+                        putJsonObject("operation") {
+                            put("type", "string")
+                            putJsonArray("enum") {
+                                CoordinatorOperationKind.entries.forEach { add(JsonPrimitive(it.wire)) }
+                            }
+                        }
+                    }
+                }
+                putJsonArray("required") {
+                    add(JsonPrimitive("operation_id"))
+                    if (apply) {
+                        add(JsonPrimitive("expected_generation"))
+                        add(JsonPrimitive("operation"))
+                    }
+                }
+                put("additionalProperties", false)
+            }
+        }
 
         private val TYPED_OP_TOOLS = buildJsonArray {
+            add(coordinatorTool(apply = true))
+            add(coordinatorTool(apply = false))
             add(buildJsonObject {
                 put("name", "secure_setting")
                 put("description", "Reads or writes an allowlisted Android setting.")

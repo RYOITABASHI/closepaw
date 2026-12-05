@@ -62,22 +62,18 @@ class McpCredentialProvider : ContentProvider() {
     }
 
     /**
-     * Heal layer 2: `content call --uri content://ai.closepaw.mcpcredential --method selfRestart`
-     * from the shell-uid watchdog. Returns `decision=go` only when the H-3 gates pass; the
-     * watchdog then runs the restart sequence itself. Shell and root only.
+     * Trusted watchdog calls enqueue recovery. Only the coordinator's dispatch shells can
+     * consume a one-shot write authorization.
      */
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         val uid = Binder.getCallingUid()
         if (!McpCredentialPolicy.isTrustedCaller(uid)) denied(uid)
-        if (method == HealWatchdogPlan.START_METHOD) {
-            // The shell can reach this local provider without adbd. A cold process has no
-            // maintenance lifetime to stop, but H-1 must still have a live maintenance owner.
-            val decision = when (arg) {
-                null, HealWatchdogPlan.REQUIRE_ACTIVE -> HealWatchdogPlan.startDecision(
-                    McpMaintenance.active?.automaticHealingStopped,
-                    requireActive = arg == HealWatchdogPlan.REQUIRE_ACTIVE,
-                )
-                else -> "invalid_argument"
+        if (method == HealWatchdogPlan.START_METHOD || method == HealWatchdogPlan.RESTART_METHOD) {
+            val identity = Binder.clearCallingIdentity()
+            val decision = try {
+                McpMaintenance.active?.authorizeCoordinatorWrite(method, arg) ?: "maintenance_inactive"
+            } finally {
+                Binder.restoreCallingIdentity(identity)
             }
             return Bundle().apply { putString(HealWatchdogPlan.DECISION_KEY, decision) }
         }

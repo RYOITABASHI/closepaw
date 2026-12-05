@@ -80,7 +80,7 @@ internal sealed interface ShizukuRouteProbe {
 }
 
 internal sealed interface ShizukuStartOutcome {
-    data class Started(val pid: Int) : ShizukuStartOutcome
+    data class Started(val identity: ShizukuServerIdentity.Present) : ShizukuStartOutcome
     data object IdentityAborted : ShizukuStartOutcome
     data object RouteGone : ShizukuStartOutcome
     /** The new server died with the deflated-library signature. Not retryable until the APK changes. */
@@ -174,10 +174,30 @@ internal enum class ShizukuHealPlan {
          * Detached server start from the extracted libraries. Lock fds 8/9 are closed so the
          * long-lived server never holds the start or watchdog lock.
          */
-        const val EXTRACTED_START_COMMAND: String =
-            "{ CLASSPATH=\"\$cp/base.apk\" setsid /system/bin/app_process -Djava.class.path=\"\$cp/base.apk\" " +
-                "-Dshizuku.library.path=\"\$lib\" /system/bin --nice-name=shizuku_server " +
-                "rikka.shizuku.server.ShizukuService </dev/null >/dev/null 2>&1 8>&- 9>&- & }"
+        const val START_EVIDENCE_FILE = "/data/local/tmp/closepaw-shizuku-launch.log"
+        private const val START_RECORD = "/data/local/tmp/closepaw-shizuku-start.pending"
+        private const val START_RECORD_GRACE_S = 120
+
+        const val START_STATUS_FILE = "/data/local/tmp/closepaw-shizuku-launch.status"
+
+        // Retain a bounded stderr prefix live, so simultaneous loss of the child and
+        // supervisor does not require a successful wait to preserve emitted evidence.
+        private val SUPERVISE_START_SCRIPT = """
+            cp=§1; lib=§2; attempt=§3
+            umask 077
+            {
+              CLASSPATH="§cp/base.apk" /system/bin/app_process -Djava.class.path="§cp/base.apk" \
+                -Dshizuku.library.path="§lib" /system/bin --nice-name=shizuku_server \
+                rikka.shizuku.server.ShizukuService </dev/null >/dev/null &
+              child=§!
+              printf '%s %s\n' "§attempt" "§child" > "$START_STATUS_FILE"
+              wait "§child"
+              printf 'wait_status=%s at=%s\n' "§?" "§(date +%s)" >> "$START_STATUS_FILE"
+            } 2>&1 | { head -c 8192; cat >/dev/null; } > "$START_EVIDENCE_FILE"
+        """.trimIndent().replace('§', '$')
+
+        val EXTRACTED_START_COMMAND = "( nohup setsid sh -c ${SelfRestartPlan.shellQuote(SUPERVISE_START_SCRIPT)} " +
+            "closepaw-shizuku-launch \"\$cp\" \"\$lib\" \"\$attempt\" </dev/null >/dev/null 2>&1 8>&- 9>&- & )"
 
         /**
          * Shared by ClosePaw's H-1 and the layer-2 watchdog: whoever holds this flock (fd 8) is the
@@ -196,30 +216,84 @@ internal enum class ShizukuHealPlan {
          * one, and reports what happened. Success is judged by a live server pid (and later the
          * binder), never by an exit code. A live server is never killed.
          */
-        fun buildHealCommand(authority: String): String =
-            "{ $ACQUIRE_START_LOCK; [ \"\$lk\" = 1 ] || { echo $HEAL_ABORT_MARKER; exit 0; }; " +
-                "$RESOLVE_INSTALL_FRAGMENT; " +
-                "[ -n \"\$lib\" ] || { echo $ROUTE_GONE_MARKER; exit 0; }; " +
-                "current=\$($IDENTITY_PROBE_COMMAND) || current=; " +
-                "case \"\$current\" in ABSENT) ;; *) echo $HEAL_ABORT_MARKER; exit 0;; esac; " +
-                "t0=\$(date '+%m-%d %H:%M:%S.000'); " +
-                "${HealWatchdogPlan.startAuthorization(authority, requireActive = true)} || " +
-                "{ echo $START_DENIED_MARKER; exit 0; }; " +
-                "$EXTRACTED_START_COMMAND; " +
-                "sleep 3; pid=\$(pidof shizuku_server 2>/dev/null); " +
-                "if [ -n \"\$pid\" ]; then echo \"$STARTED_MARKER \$pid\"; " +
-                "elif logcat -b crash -d -T \"\$t0\" 2>/dev/null | grep -qE '$TERMINAL_LINK_SIGNATURE'; " +
-                "then echo \"$TERMINAL_LINK_MARKER \$cp\"; " +
-                "else echo $DIED_MARKER; fi; } 8>>$START_LOCK_FILE"
+        fun buildHealCommand(authority: String, permitToken: String): String = """
+            {
+              $ACQUIRE_START_LOCK
+              [ "§lk" = 1 ] || { echo $HEAL_ABORT_MARKER; exit 0; }
+              current=§(
+                ${ShizukuInventory.PROBE_COMMAND}
+              )
+              [ "§current" = ABSENT ] || { printf '%s\n' "$HEAL_ABORT_MARKER" "§current"; exit 0; }
+              $RESOLVE_INSTALL_FRAGMENT
+              [ -n "§lib" ] || { echo $ROUTE_GONE_MARKER; exit 0; }
+
+              read -r now idle < /proc/uptime
+              now=§{now%%.*}
+              boot=§(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+              case "§now" in ''|*[!0-9]*) echo $HEAL_ABORT_MARKER; exit 0;; esac
+              [ -n "§boot" ] || { echo $HEAL_ABORT_MARKER; exit 0; }
+              if [ -f $START_RECORD ]; then
+                read -r old_boot old_at < $START_RECORD || { echo $HEAL_ABORT_MARKER; exit 0; }
+                case "§old_at" in ''|*[!0-9]*) echo $HEAL_ABORT_MARKER; exit 0;; esac
+                if [ "§old_boot" = "§boot" ] && [ "§((now-old_at))" -lt $START_RECORD_GRACE_S ]; then
+                  echo $HEAL_ABORT_MARKER
+                  exit 0
+                fi
+              fi
+              umask 077
+              printf '%s %s\n' "§boot" "§now" > "$START_RECORD.tmp" &&
+                mv -f "$START_RECORD.tmp" "$START_RECORD" || { echo $HEAL_ABORT_MARKER; exit 0; }
+              t0=§(date '+%m-%d %H:%M:%S.000')
+              current=§(
+                ${ShizukuInventory.PROBE_COMMAND}
+              )
+              if [ "§current" != ABSENT ]; then
+                rm -f "$START_RECORD"
+                printf '%s\n' "$HEAL_ABORT_MARKER" "§current"
+                exit 0
+              fi
+              for artifact in "$START_STATUS_FILE" "$START_EVIDENCE_FILE"; do
+                if [ -f "§artifact" ]; then
+                  cp -p "§artifact" "§artifact.previous" || { echo $HEAL_ABORT_MARKER; exit 0; }
+                fi
+              done
+              ${HealWatchdogPlan.authorization(authority, HealWatchdogPlan.START_METHOD, permitToken)} ||
+                { rm -f "$START_RECORD"; echo $START_DENIED_MARKER; exit 0; }
+              attempt="§boot:§now"
+              $EXTRACTED_START_COMMAND
+              sleep 3
+              current=§(
+                ${ShizukuInventory.PROBE_COMMAND}
+              )
+              case "§current" in
+                ABSENT)
+                  if logcat -b crash -d -T "§t0" 2>/dev/null | grep -qE '$TERMINAL_LINK_SIGNATURE'; then
+                    echo "$TERMINAL_LINK_MARKER §cp"
+                  else
+                    echo $DIED_MARKER
+                  fi;;
+                *'
+            '*|UNKNOWN) printf '%s\n' "$HEAL_ABORT_MARKER" "§current";;
+                *)
+                  if read -r seen_attempt seen_pid < "$START_STATUS_FILE" &&
+                    [ "§seen_attempt" = "§attempt" ] && [ "§seen_pid" = "§{current%% *}" ]; then
+                    rm -f "$START_RECORD"
+                    echo "$STARTED_MARKER §current"
+                  else
+                    echo $HEAL_ABORT_MARKER
+                  fi;;
+              esac
+            } 8>>$START_LOCK_FILE
+        """.trimIndent().replace('§', '$')
 
         fun parseStartOutcome(output: String): ShizukuStartOutcome {
             val lines = output.lineSequence().map(String::trim).filter(String::isNotEmpty).toList()
             if (HEAL_ABORT_MARKER in lines) return ShizukuStartOutcome.IdentityAborted
             if (ROUTE_GONE_MARKER in lines) return ShizukuStartOutcome.RouteGone
             lines.firstOrNull { it.startsWith("$STARTED_MARKER ") }?.let { line ->
-                val pid = line.removePrefix("$STARTED_MARKER ").trim().split(Regex("\\s+")).firstOrNull()
-                    ?.toIntOrNull()
-                return if (pid != null && pid > 0) ShizukuStartOutcome.Started(pid) else ShizukuStartOutcome.Unparsed
+                val identity = parseServerIdentity(line.removePrefix("$STARTED_MARKER "))
+                return if (identity is ShizukuServerIdentity.Present) ShizukuStartOutcome.Started(identity)
+                    else ShizukuStartOutcome.Unparsed
             }
             lines.firstOrNull { it == TERMINAL_LINK_MARKER || it.startsWith("$TERMINAL_LINK_MARKER ") }?.let { line ->
                 val key = line.removePrefix(TERMINAL_LINK_MARKER).trim().takeIf { it.startsWith("/data/app/") }
@@ -387,8 +461,14 @@ internal object SelfRestartPlan {
      * session so it completes after this process dies. Other accessibility services are preserved;
      * nothing is launched in the foreground.
      */
-    fun buildCommand(packageName: String, component: String, aliases: List<String> = emptyList()): String {
-        val script = restartScript(packageName, component, aliases)
+    fun buildCommand(
+        packageName: String,
+        component: String,
+        aliases: List<String> = emptyList(),
+        authority: String? = null,
+        permitToken: String? = null,
+    ): String {
+        val script = restartScript(packageName, component, aliases, authority, permitToken)
         // ClosePaw's channel closes the stream as soon as the exit marker arrives, and adbd then
         // hangs up the session. A plain `setsid … &` child can be hit before it has left the
         // session (D1, 2026-11-26). Double fork + nohup (SIGHUP ignored) + a short wait before
@@ -397,15 +477,23 @@ internal object SelfRestartPlan {
             "sleep 1; echo $DISPATCHED_MARKER"
     }
 
-    /** The bare restart sequence (no detaching); also run in-line by the layer-2 watchdog. */
-    fun restartScript(packageName: String, component: String, aliases: List<String> = emptyList()): String {
+    fun restartScript(
+        packageName: String,
+        component: String,
+        aliases: List<String> = emptyList(),
+        authority: String? = null,
+        permitToken: String? = null,
+    ): String {
         val componentPattern = Regex("[A-Za-z0-9_.]+/[A-Za-z0-9_.\$]+")
         require(packageName.matches(Regex("[A-Za-z0-9_.]+")))
         require(component.matches(componentPattern) && aliases.all { it.matches(componentPattern) })
         val removals = (listOf(component) + aliases).joinToString(" ") { "-e ${shellQuote(it)}" }
         val key = "enabled_accessibility_services"
         // The pre-stop sleep lets the dispatch reply reach ClosePaw first; starts are latched meanwhile.
-        return "sleep 2; am force-stop $packageName; sleep 1; " +
+        val authorization = authority?.let {
+            "${HealWatchdogPlan.authorization(it, HealWatchdogPlan.RESTART_METHOD, requireNotNull(permitToken))} || exit 1; "
+        }.orEmpty()
+        return "sleep 2; ${authorization}am force-stop $packageName; sleep 1; " +
             "c=${shellQuote(component)}; " +
             "cur=\$(settings get secure $key); [ \"\$cur\" = null ] && cur=; " +
             "rest=\$(printf '%s\\n' \"\$cur\" | tr ':' '\\n' | grep -vx -F $removals -e '' | tr '\\n' ':'); " +
@@ -469,31 +557,25 @@ internal sealed interface WatchdogResidency {
 internal enum class WatchdogEnsureAction { NONE, DEPLOY, DEGRADED_ABSENT, DEGRADED_UNCONFIRMED }
 
 /**
- * Heal layer 2 watchdog: a shell-uid loop, detached like H-3, that restarts a vanished Shizuku
- * server from the extracted libraries and then asks ClosePaw (shell-only `content call`) whether
- * to run the restart sequence itself, so recovery completes without ClosePaw's adb channel.
- * A live server is never killed. One instance at a time (pid file + cmdline check).
+ * Shell-uid observer that submits absence and periodic ticks through the trusted provider.
+ * One instance runs at a time under the watchdog residency lock.
  */
 internal object HealWatchdogPlan {
-    const val NAME = "closepaw-heal-watchdog-v2"
+    const val NAME = "closepaw-heal-watchdog-v3"
     private const val LEGACY_NAME = "closepaw-heal-watchdog-v1"
+    private const val FORMER_WRITER_NAME = "closepaw-heal-watchdog-v2"
     /** A persisting degraded residency state is re-recorded at most this often. */
     const val DEGRADED_RECORD_INTERVAL_MS = 10 * 60_000L
     const val START_METHOD = "authorizeShizukuStart"
-    const val REQUIRE_ACTIVE = "maintenance"
-
-    fun startDecision(stopped: Boolean?, requireActive: Boolean): String = when {
-        stopped == true -> "stopped"
-        stopped == null && requireActive -> "maintenance_inactive"
-        else -> ExternalSelfRestartPlan.GO
-    }
-
-    fun startAuthorization(authority: String, requireActive: Boolean): String {
+    const val RESTART_METHOD = "authorizeShizukuRecreation"
+    fun authorization(authority: String, method: String, permitToken: String): String {
+        require(method == START_METHOD || method == RESTART_METHOD)
         require(authority.matches(Regex("[A-Za-z0-9_.]+")))
-        val arg = if (requireActive) " --arg $REQUIRE_ACTIVE" else ""
-        return "reply=\$(timeout 5 content call --uri content://$authority --method $START_METHOD$arg 2>/dev/null) && " +
+        require(permitToken.matches(Regex("[0-9a-f]{32}")))
+        return "reply=\$(timeout 5 content call --uri content://$authority --method $method --arg $permitToken 2>/dev/null) && " +
             "[ \"\$reply\" = 'Result: Bundle[{$DECISION_KEY=${ExternalSelfRestartPlan.GO}}]' ]"
     }
+
     const val PID_FILE = "/data/local/tmp/closepaw-heal-watchdog.pid"
     const val LOG_FILE = "/data/local/tmp/closepaw-heal-watchdog.log"
     /** Held (flock on fd 9) for the watchdog's whole life; a second instance exits at once. */
@@ -523,8 +605,6 @@ internal object HealWatchdogPlan {
     const val TRANSIENT_DECISIONS = "${ExternalSelfRestartPlan.HEAL_IN_FLIGHT}|maintenance_inactive"
     const val RETRY_MAX = 6
     const val RETRY_S = 5
-    private const val ATTEMPT_INTERVAL_S = ShizukuHealPlan.MIN_ATTEMPT_INTERVAL_MS / 1_000
-    private const val ATTEMPT_WINDOW_S = ATTEMPT_WINDOW_MS / 1_000
 
     fun parseLaunch(output: String): Pair<Boolean, Int>? {
         val fields = output.trim().split(' ')
@@ -591,7 +671,7 @@ internal object HealWatchdogPlan {
         }
     }
 
-    fun script(restartScript: String, authority: String): String {
+    fun script(authority: String): String {
         require(authority.matches(Regex("[A-Za-z0-9_.]+")))
         return """
             {
@@ -600,40 +680,22 @@ internal object HealWatchdogPlan {
             trim() { if [ "§(wc -c < "§LOG")" -gt 65536 ]; then tail -c 32768 "§LOG" > "§LOG.t" && mv "§LOG.t" "§LOG"; fi; };
             log() { echo "§(date +%s) watchdog_pid=§§ §*" >> "§LOG"; trim; };
             witness() { we=§(date +%s); wup=§(cut -d' ' -f1 /proc/uptime); wup=§{wup%%.*}; sp=§(pidof shizuku_server 2>/dev/null | cut -d' ' -f1); st=; if [ -n "§sp" ]; then st=§(sed -n 's/^.*) //p' "/proc/§sp/stat" 2>/dev/null | awk '{print §20}'); fi; ap=§(pidof adbd 2>/dev/null | cut -d' ' -f1); echo "W §we §{wup:-0} §{sp:-0}:§{st:-0} §{ap:-0} §§" >> "§LOG"; trim; };
-            ask() { r=§(timeout 5 content call --uri content://$authority --method $METHOD 2>&1) || r=; last=§(echo "§r" | grep -o '$DECISION_KEY=[a-z_]*' | head -n 1 | cut -d= -f2); case "§r" in 'Result: Bundle[{$DECISION_KEY=${ExternalSelfRestartPlan.GO}}]') log "selfRestart go (§1)"; $restartScript; log "restart sequence done";; 'Result: Bundle[{$DECISION_KEY=${ExternalSelfRestartPlan.NOT_NEEDED}}]') log "binder ready server_pid=§(pidof shizuku_server) (§1)";; *) log "selfRestart §(echo "§r" | grep -o '$DECISION_KEY=[a-z_]*' | head -n 1) (§1)";; esac; };
-            retry_ask() { t=0; while :; do ask "§1"; case "§last" in $TRANSIENT_DECISIONS) t=§((t+1)); [ "§t" -ge $RETRY_MAX ] && break; sleep $RETRY_S;; *) break;; esac; done; };
-            log "start"; absent_since=; n=0; w=0; next_start=0; attempts=;
+            ask() {
+              r=§(timeout 5 content call --uri content://$authority --method $METHOD 2>&1) || r=;
+              decision=§(echo "§r" | grep -o '$DECISION_KEY=[a-z_]*' | head -n 1);
+              log "coordinator §decision (§1)";
+            };
+            log "start"; absent_since=; n=0; w=0;
             while :; do
               read -r uptime idle < /proc/uptime; now=§{uptime%%.*};
               if pidof shizuku_server >/dev/null 2>&1; then absent_since=;
               elif [ -n "§now" ]; then
                 absent_since=§{absent_since:-§now};
-                if [ "§((now-absent_since))" -ge $ABSENT_GRACE_S ] && [ "§now" -ge "§next_start" ]; then
-                  absent_since=; started=0; recent=; count=0;
-                  for at in §attempts; do
-                    if [ "§((now-at))" -lt $ATTEMPT_WINDOW_S ]; then recent="§recent §at"; count=§((count+1)); fi;
-                  done;
-                  attempts=§recent;
-                  if [ "§count" -lt ${ShizukuHealPlan.MAX_ATTEMPTS_PER_HOUR} ]; then
-                    { ${ShizukuHealPlan.ACQUIRE_START_LOCK}; if [ "§lk" = 1 ]; then
-                        ${ShizukuHealPlan.RESOLVE_INSTALL_FRAGMENT};
-                        current=§(${ShizukuHealPlan.IDENTITY_PROBE_COMMAND});
-                        if [ -n "§lib" ] && [ "§current" = ABSENT ]; then
-                          if ${startAuthorization(authority, requireActive = false)}; then
-                            read -r uptime idle < /proc/uptime; now=§{uptime%%.*};
-                            attempts="§attempts §now"; next_start=§((now+$ATTEMPT_INTERVAL_S));
-                            ${ShizukuHealPlan.EXTRACTED_START_COMMAND};
-                            sleep 4;
-                            server_pid=§(pidof shizuku_server 2>/dev/null);
-                            if [ -n "§server_pid" ]; then started=1; log "shizuku started server_pid=§server_pid"; else log "shizuku start failed"; fi;
-                          else log "start authorization denied"; fi;
-                        else log "start skipped (no extracted libs or server identity not absent)"; fi;
-                      else log "start lock busy"; fi; } 8>>${ShizukuHealPlan.START_LOCK_FILE};
-                    if [ "§started" = 1 ]; then sleep 6; retry_ask after_start; fi;
-                  fi;
+                if [ "§((now-absent_since))" -ge $ABSENT_GRACE_S ]; then
+                  ask absent; absent_since=§now;
                 fi;
               fi;
-              n=§((n+1)); if [ "§n" -ge $CHECK_EVERY_LOOPS ]; then n=0; if pidof shizuku_server >/dev/null 2>&1; then ask periodic; [ "§last" = ${ExternalSelfRestartPlan.HEAL_IN_FLIGHT} ] && n=${CHECK_EVERY_LOOPS - 1}; fi; fi;
+              n=§((n+1)); if [ "§n" -ge $CHECK_EVERY_LOOPS ]; then n=0; ask periodic; fi;
               w=§((w+1)); if [ "§w" -ge $WITNESS_EVERY_LOOPS ]; then w=0; witness; fi;
               sleep $LOOP_S;
             done;
@@ -649,7 +711,11 @@ internal object HealWatchdogPlan {
         };
         p=§(cat $PID_FILE 2>/dev/null);
         if matches $NAME; then echo "$RUNNING_MARKER §p"; exit 0; fi;
-        if matches $LEGACY_NAME; then kill -TERM "§p" || exit 1; fi;
+        if matches $LEGACY_NAME || matches $FORMER_WRITER_NAME; then
+          kill -TERM "§p" || exit 1
+          # A sleeping child of the former watchdog can still hold fd 9 after TERM.
+          timeout 21 sh -c 'flock 9' 9>>$INSTANCE_LOCK_FILE || exit 1
+        fi;
         ( nohup setsid sh -c ${SelfRestartPlan.shellQuote(script)} $NAME </dev/null >/dev/null 2>&1 & );
         for i in 1 2 3; do
           sleep 1; p=§(cat $PID_FILE 2>/dev/null);
@@ -660,7 +726,12 @@ internal object HealWatchdogPlan {
 }
 
 /** A process identity that survives pid reuse: pid plus start ticks from /proc/<pid>/stat. */
-internal data class WitnessProcess(val pid: Int, val startTicks: Long)
+internal data class WitnessProcess(
+    val pid: Int,
+    val startTicks: Long,
+    val state: String? = null,
+    val cgroup: String? = null,
+)
 
 /**
  * One field's observation in a single witness pass. [Unobserved] means no surface could
@@ -678,11 +749,15 @@ internal data class WitnessObservation(
     val server: WitnessObs<WitnessProcess>,
     val watchdog: WitnessObs<WitnessProcess>,
     val adbd: WitnessObs<Int>,
+    val adbdIdentity: WitnessObs<WitnessProcess> = WitnessObs.Unobserved,
+    val systemServer: WitnessObs<WitnessProcess> = WitnessObs.Unobserved,
 ) {
     val anyObserved: Boolean
         get() = server !is WitnessObs.Unobserved ||
             watchdog !is WitnessObs.Unobserved ||
-            adbd !is WitnessObs.Unobserved
+            adbd !is WitnessObs.Unobserved ||
+            adbdIdentity !is WitnessObs.Unobserved ||
+            systemServer !is WitnessObs.Unobserved
 
     companion object {
         val UNOBSERVED: WitnessObservation =
@@ -697,6 +772,8 @@ internal data class WitnessRecord(
     val adbd: WitnessObs<Int> = WitnessObs.Unobserved,
     /** Wall time of the last pass that observed at least one field; 0 when none ever did. */
     val observedAtMs: Long = 0L,
+    val adbdIdentity: WitnessObs<WitnessProcess> = WitnessObs.Unobserved,
+    val systemServer: WitnessObs<WitnessProcess> = WitnessObs.Unobserved,
 )
 
 /** One field's change between the stored record and a fresh observation. */
@@ -709,46 +786,52 @@ internal data class WitnessTransition(
 /**
  * Death-evidence witness (bundle W-2, 2026-12-01): the pure half of the app-side
  * last-seen record. The maintenance pass probes the Shizuku server, the layer-2
- * watchdog and adbd once per pass over the surfaces it already uses, folds the
- * observation into the durable record via [merge], and logs every transition, so the
- * next unexplained death leaves a timeline: if the adbd pid changed across the death
- * window, adbd restarted inside it; if it did not, adbd is cleared. Observation only —
- * nothing here feeds a heal decision.
+ * watchdog, adbd and system_server over the surfaces it already uses, folds the
+ * observation into the durable record via [merge], and logs process-generation and
+ * cgroup transitions. Scheduler state is recorded on each heartbeat. The legacy
+ * adbd PID field remains in the record for older witness readers.
  */
 internal object IdentityWitnessPlan {
     const val FIELD_SERVER = "server"
     const val FIELD_WATCHDOG = "watchdog"
     const val FIELD_ADBD = "adbd"
+    const val FIELD_SYSTEM_SERVER = "system_server"
+    private const val FIELD_ADBD_IDENTITY = "adbdIdentity"
     const val PROBE_MARKER = "WITNESS"
 
     /**
-     * One probe for all three identities, in the [ShizukuHealPlan.IDENTITY_PROBE_COMMAND]
-     * idiom: start ticks are read by stripping through the last ") " so spaces in comm
-     * cannot shift the field (field 20 of the remainder = field 22 of /proc/<pid>/stat).
-     * A pid whose ticks cannot be read is reported with empty ticks (the parser maps it
-     * to [WitnessObs.Unobserved], never to a fabricated identity); the watchdog pid is
-     * taken from its pid file and accepted only when the process cmdline ends with the
-     * watchdog's name (the residency probe's check), so a stale pid file or a recycled
-     * pid reads as absent rather than as a live stranger.
+     * A failed inspection or a list of candidates is unknown. Re-read start ticks
+     * after reading cgroup to avoid combining data across a recycled PID.
      */
-    val PROBE_COMMAND: String =
-        "sp=\$(pidof shizuku_server 2>/dev/null | cut -d' ' -f1); " +
-            "case \"\$sp\" in ''|0|*[!0-9]*) sp=;; esac; " +
-            "st=; if [ -n \"\$sp\" ]; then " +
-            "st=\$(sed -n 's/^.*) //p' \"/proc/\$sp/stat\" 2>/dev/null | awk '{print \$20}'); " +
-            "case \"\$st\" in ''|*[!0-9]*) st=;; esac; fi; " +
-            "wp=\$(cat ${HealWatchdogPlan.PID_FILE} 2>/dev/null); " +
-            "case \"\$wp\" in ''|0|*[!0-9]*) wp=;; esac; " +
-            "if [ -n \"\$wp\" ]; then " +
-            "wn=\$(tr '\\000' '\\n' 2>/dev/null < \"/proc/\$wp/cmdline\" | tail -n 1); " +
-            "[ \"\$wn\" = \"${HealWatchdogPlan.NAME}\" ] || wp=; fi; " +
-            "wt=; if [ -n \"\$wp\" ]; then " +
-            "wt=\$(sed -n 's/^.*) //p' \"/proc/\$wp/stat\" 2>/dev/null | awk '{print \$20}'); " +
-            "case \"\$wt\" in ''|*[!0-9]*) wt=;; esac; fi; " +
-            "if [ -z \"\$wt\" ]; then wp=; fi; " +
-            "ap=\$(pidof adbd 2>/dev/null | cut -d' ' -f1); " +
-            "case \"\$ap\" in ''|0|*[!0-9]*) ap=;; esac; " +
-            "echo \"$PROBE_MARKER srv=\$sp:\$st wd=\$wp:\$wt adbd=\$ap\""
+    val PROBE_COMMAND: String = """
+        by_name() {
+          p=§(pidof "§1" 2>/dev/null); rc=§?;
+          case "§rc:§p" in 1:) return;; 0:*) ;; *) echo '?'; return;; esac;
+          sample "§p";
+        }
+        sample() {
+          p=§1;
+          case "§p" in ''|0|*[!0-9]*) echo '?'; return;; esac;
+          fields=§(sed -n 's/^.*) //p' "/proc/§p/stat" 2>/dev/null | awk '{print §1, §20}');
+          state=§{fields%% *}; ticks=§{fields#* };
+          case "§ticks" in ''|*[!0-9]*) echo "§p:"; return;; esac;
+          cg=§(awk -F: '/^0::/ { print; found=1; exit } NR == 1 { first=§0 } END { if (!found && NR > 0) print first }' "/proc/§p/cgroup" 2>/dev/null);
+          check_ticks=§(sed -n 's/^.*) //p' "/proc/§p/stat" 2>/dev/null | awk '{print §20}');
+          if [ "§ticks" = "§check_ticks" ]; then echo "§p:§ticks:§state:§cg"; else echo '?'; fi;
+        }
+        watchdog_sample() {
+          [ -e "${HealWatchdogPlan.PID_FILE}" ] || return;
+          p=§(cat "${HealWatchdogPlan.PID_FILE}" 2>/dev/null);
+          case "§p" in ''|0|*[!0-9]*) echo '?'; return;; esac;
+          [ -d "/proc/§p" ] || return;
+          name=§(tr '\000' '\n' 2>/dev/null < "/proc/§p/cmdline" | tail -n 1);
+          case "§name" in
+            "${HealWatchdogPlan.NAME}") sample "§p";;
+            '') echo '?';;
+          esac;
+        }
+        echo "$PROBE_MARKER srv=§(by_name shizuku_server) wd=§(watchdog_sample) adbd=§(by_name adbd) system=§(by_name system_server)"
+    """.trimIndent().replace("§", "$")
 
     /** Parses one probe output; null when the marker line is missing or malformed. */
     fun parseProbe(output: String): WitnessObservation? {
@@ -758,21 +841,28 @@ internal object IdentityWitnessPlan {
             val i = token.indexOf('=')
             if (i <= 0) null else token.substring(0, i) to token.substring(i + 1)
         }.toMap()
-        if (fields.keys != setOf("srv", "wd", "adbd")) return null
+        val legacyFields = setOf("srv", "wd", "adbd")
+        if (fields.keys != legacyFields && fields.keys != legacyFields + "system") return null
+        val adbd = fields.getValue("adbd")
         return WitnessObservation(
             server = parseProcess(fields.getValue("srv")),
             watchdog = parseProcess(fields.getValue("wd")),
-            adbd = parsePid(fields.getValue("adbd")),
+            adbd = parsePid(adbd.substringBefore(':')),
+            adbdIdentity = if ("system" in fields) parseProcess(adbd) else WitnessObs.Unobserved,
+            systemServer = fields["system"]?.let(::parseProcess) ?: WitnessObs.Unobserved,
         )
     }
 
     private fun parseProcess(value: String): WitnessObs<WitnessProcess> {
-        val pidPart = value.substringBefore(':')
+        val parts = value.split(':', limit = 4)
+        val pidPart = parts[0]
         if (pidPart.isEmpty()) return WitnessObs.Absent
         val pid = pidPart.toIntOrNull()?.takeIf { it > 0 } ?: return WitnessObs.Unobserved
-        val ticks = value.substringAfter(':', "").toLongOrNull()?.takeIf { it >= 0 }
+        val ticks = parts.getOrNull(1)?.toLongOrNull()?.takeIf { it >= 0 }
             ?: return WitnessObs.Unobserved
-        return WitnessObs.Seen(WitnessProcess(pid, ticks))
+        val state = parts.getOrNull(2)?.takeIf { it.length == 1 && it[0].isLetter() }
+        val cgroup = parts.getOrNull(3)?.takeIf { it.length in 1..512 }
+        return WitnessObs.Seen(WitnessProcess(pid, ticks, state, cgroup))
     }
 
     private fun parsePid(value: String): WitnessObs<Int> {
@@ -797,31 +887,56 @@ internal object IdentityWitnessPlan {
             if (observed != stored) transitions += WitnessTransition(field, stored, observed)
             return observed
         }
+        fun foldProcess(
+            field: String,
+            stored: WitnessObs<WitnessProcess>,
+            observed: WitnessObs<WitnessProcess>,
+        ): WitnessObs<WitnessProcess> {
+            if (stored is WitnessObs.Seen && observed is WitnessObs.Seen &&
+                stored.value.pid == observed.value.pid && stored.value.startTicks == observed.value.startTicks
+            ) {
+                val current = observed.value.copy(cgroup = observed.value.cgroup ?: stored.value.cgroup)
+                if (current.cgroup != stored.value.cgroup) {
+                    transitions += WitnessTransition(field, stored, WitnessObs.Seen(current))
+                }
+                return WitnessObs.Seen(current)
+            }
+            return fold(field, stored, observed)
+        }
+        val server = foldProcess(FIELD_SERVER, record.server, observation.server)
+        val watchdog = foldProcess(FIELD_WATCHDOG, record.watchdog, observation.watchdog)
+        val adbdIdentity = foldProcess(FIELD_ADBD, record.adbdIdentity, observation.adbdIdentity)
+        val adbd = if (observation.adbdIdentity is WitnessObs.Unobserved) {
+            fold(FIELD_ADBD, record.adbd, observation.adbd)
+        } else observation.adbd
         val merged = WitnessRecord(
-            server = fold(FIELD_SERVER, record.server, observation.server),
-            watchdog = fold(FIELD_WATCHDOG, record.watchdog, observation.watchdog),
-            adbd = fold(FIELD_ADBD, record.adbd, observation.adbd),
+            server = server,
+            watchdog = watchdog,
+            adbd = adbd,
             observedAtMs = if (observation.anyObserved) nowMs else record.observedAtMs,
+            adbdIdentity = adbdIdentity,
+            systemServer = foldProcess(FIELD_SYSTEM_SERVER, record.systemServer, observation.systemServer),
         )
         return merged to transitions
     }
 
     fun encodeRecord(record: WitnessRecord): String = buildJsonObject {
-        put(FIELD_SERVER, encodeObs(record.server) { process ->
-            buildJsonObject {
-                put("pid", process.pid)
-                put("startTicks", process.startTicks)
-            }
-        })
-        put(FIELD_WATCHDOG, encodeObs(record.watchdog) { process ->
-            buildJsonObject {
-                put("pid", process.pid)
-                put("startTicks", process.startTicks)
-            }
-        })
+        put(FIELD_SERVER, encodeProcessObs(record.server))
+        put(FIELD_WATCHDOG, encodeProcessObs(record.watchdog))
         put(FIELD_ADBD, encodeObs(record.adbd) { pid -> buildJsonObject { put("pid", pid) } })
+        put(FIELD_ADBD_IDENTITY, encodeProcessObs(record.adbdIdentity))
+        put(FIELD_SYSTEM_SERVER, encodeProcessObs(record.systemServer))
         put("observedAtMs", record.observedAtMs)
     }.toString()
+
+    fun encodeProcessObs(obs: WitnessObs<WitnessProcess>): JsonObject = encodeObs(obs, ::processJson)
+
+    private fun processJson(process: WitnessProcess): JsonObject = buildJsonObject {
+        put("pid", process.pid)
+        put("startTicks", process.startTicks)
+        process.state?.let { put("state", it) }
+        process.cgroup?.let { put("cgroup", it) }
+    }
 
     /**
      * Decodes a stored record; null when the text is not a JSON object at all. A single
@@ -838,7 +953,9 @@ internal object IdentityWitnessPlan {
             server = decodeProcessObs(root[FIELD_SERVER]),
             watchdog = decodeProcessObs(root[FIELD_WATCHDOG]),
             adbd = decodePidObs(root[FIELD_ADBD]),
-            observedAtMs = root["observedAtMs"]?.jsonPrimitive?.longOrNull ?: 0L,
+            observedAtMs = (root["observedAtMs"] as? JsonPrimitive)?.longOrNull ?: 0L,
+            adbdIdentity = decodeProcessObs(root[FIELD_ADBD_IDENTITY]),
+            systemServer = decodeProcessObs(root[FIELD_SYSTEM_SERVER]),
         )
     }
 
@@ -854,7 +971,7 @@ internal object IdentityWitnessPlan {
             }
         }
 
-    private fun decodeProcessObs(element: JsonElement?): WitnessObs<WitnessProcess> {
+    fun decodeProcessObs(element: JsonElement?): WitnessObs<WitnessProcess> {
         val obj = element as? JsonObject ?: return WitnessObs.Unobserved
         return when (obj["state"]?.jsonPrimitive?.contentOrNull) {
             "seen" -> {
@@ -862,8 +979,10 @@ internal object IdentityWitnessPlan {
                 val pid = value["pid"]?.jsonPrimitive?.longOrNull
                     ?.takeIf { it > 0 && it <= Int.MAX_VALUE }?.toInt()
                 val ticks = value["startTicks"]?.jsonPrimitive?.longOrNull?.takeIf { it >= 0 }
+                val state = (value["state"] as? JsonPrimitive)?.contentOrNull
+                val cgroup = (value["cgroup"] as? JsonPrimitive)?.contentOrNull
                 if (pid != null && ticks != null) {
-                    WitnessObs.Seen(WitnessProcess(pid, ticks))
+                    WitnessObs.Seen(WitnessProcess(pid, ticks, state, cgroup))
                 } else {
                     WitnessObs.Unobserved
                 }
@@ -902,10 +1021,7 @@ internal object IdentityWitnessPlan {
 
     private fun renderObs(obs: WitnessObs<*>): JsonElement = when (obs) {
         is WitnessObs.Seen -> when (val value = obs.value) {
-            is WitnessProcess -> buildJsonObject {
-                put("pid", value.pid)
-                put("startTicks", value.startTicks)
-            }
+            is WitnessProcess -> processJson(value)
             is Int -> buildJsonObject { put("pid", value) }
             else -> JsonNull
         }

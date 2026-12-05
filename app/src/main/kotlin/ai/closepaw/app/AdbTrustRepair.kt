@@ -86,6 +86,7 @@ internal class AdbTrustRepair(
     private val channel: AdbShellChannel,
     private val wirelessManager: AdbWirelessManager,
     private val recordEvent: (detail: String, evidence: String?) -> Unit,
+    private val onPaired: () -> Unit,
 ) {
 
     private fun record(detail: String, evidence: String? = null) = recordEvent(detail, evidence)
@@ -243,6 +244,7 @@ internal class AdbTrustRepair(
             // channel's, distinct from the CDP stack's "ClosePaw@…" entry.
             AdbPairingClient(identity, deviceLabel = CHANNEL_DEVICE_LABEL)
                 .pair(AdbConnectionManager.LOCALHOST, pairPort, psk)
+            onPaired()
             record("adb_trust_repair_paired", "pair_port=$pairPort")
             true
         } catch (e: CancellationException) {

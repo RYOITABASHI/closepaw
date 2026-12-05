@@ -37,6 +37,8 @@ internal data class DeathWifiState(
     val validated: Boolean?,
 )
 
+internal data class DeathLaunchEvidence(val waitStatus: String?, val stderr: String?)
+
 /** Post-recovery evidence merged into a snapshot (design §3.3). */
 internal data class DeathHarvest(
     val harvestedAtMs: Long,
@@ -46,16 +48,18 @@ internal data class DeathHarvest(
     val serverCgroup: String?,
     val adbdCgroup: String?,
     val wifiRecLines: List<String>,
+    val launch: DeathLaunchEvidence? = null,
 )
 
 /**
- * What captured a snapshot. [BINDER_DEAD] is the binder-death listener — an actual server
- * death. [INSURANCE] is the recovery-pass fallback (binder found dead with no snapshot in the
- * ring window): it may be a death the listener missed, or just a server that was never up.
+ * What captured a snapshot. [BINDER_DEAD] records a binder lifecycle signal, which may
+ * occur even while the server process continues. [INSURANCE] is the recovery-pass
+ * fallback. [IDENTITY_TRANSITION] preserves the interval of a witnessed process change.
  */
 internal enum class DeathTrigger(val wire: String) {
     BINDER_DEAD("binder_dead"),
     INSURANCE("insurance"),
+    IDENTITY_TRANSITION("identity_transition"),
     ;
 
     companion object {
@@ -85,6 +89,11 @@ internal data class DeathSnapshot(
     val trigger: DeathTrigger = DeathTrigger.BINDER_DEAD,
     /** When the completed snapshot was staged where the VM collects it; null until then. */
     val stagedAtMs: Long? = null,
+    val lastAdbdIdentity: WitnessObs<WitnessProcess> = WitnessObs.Unobserved,
+    val lastSystemServer: WitnessObs<WitnessProcess> = WitnessObs.Unobserved,
+    val preRecoveryLogcat: List<String> = emptyList(),
+    val preRecoveryCapturedAtMs: Long? = null,
+    val preRecoveryLaunch: DeathLaunchEvidence? = null,
 )
 
 /**
@@ -109,6 +118,7 @@ internal object DeathWitnessPlan {
     const val KIND_SERVER_IDENTITY = "server_identity"
     const val KIND_WATCHDOG_IDENTITY = "watchdog_identity"
     const val KIND_ADBD_IDENTITY = "adbd_identity"
+    const val KIND_SYSTEM_SERVER_IDENTITY = "system_server_identity"
 
     const val ADB_ENABLED_KEY = "adb_enabled"
 
@@ -120,6 +130,8 @@ internal object DeathWitnessPlan {
     const val EVENTS_KEEP_BYTES = 64 * 1024
     const val SNAPSHOTS_KEPT = 3
 
+    private const val SPOOL_MAX_LINES = 400
+    private const val SPOOL_MAX_BYTES = 24 * 1024
     const val HARVEST_LOGCAT_MAX_LINES = 200
     const val HARVEST_LOGCAT_MAX_BYTES = 64 * 1024
     const val HARVEST_WIFI_MAX_LINES = 200
@@ -132,6 +144,9 @@ internal object DeathWitnessPlan {
     private const val SECTION_LOGCAT = "===DEATH_LOGCAT==="
     private const val SECTION_IDENT = "===DEATH_IDENT==="
     private const val SECTION_WIFI = "===DEATH_WIFI==="
+    private const val SECTION_LAUNCH = "===DEATH_LAUNCH==="
+    private const val LAUNCH_STDERR_BYTES = 8 * 1024
+    private const val LAUNCH_STATUS_BYTES = 2 * 1024
 
     // ---- Ring events: JSONL encode/decode ------------------------------------
 
@@ -190,6 +205,7 @@ internal object DeathWitnessPlan {
         wifi: DeathWifiState,
         ring: List<DeathRingEvent>,
         trigger: DeathTrigger = DeathTrigger.BINDER_DEAD,
+        logcatSpool: List<String> = emptyList(),
     ): DeathSnapshot = DeathSnapshot(
         detectedAtMs = detectedAtMs,
         detectedUptimeS = detectedUptimeS,
@@ -201,6 +217,9 @@ internal object DeathWitnessPlan {
         ringTail = ringTail(ring, detectedAtMs),
         pendingHarvest = true,
         trigger = trigger,
+        lastAdbdIdentity = lastSeen.adbdIdentity,
+        lastSystemServer = lastSeen.systemServer,
+        preRecoveryLogcat = mergeLogcatSpool(emptyList(), logcatSpool, detectedAtMs),
     )
 
     fun completeHarvest(snapshot: DeathSnapshot, harvest: DeathHarvest): DeathSnapshot =
@@ -212,6 +231,27 @@ internal object DeathWitnessPlan {
         put("lastServer", encodeProcessObs(snapshot.lastServer))
         put("lastWatchdog", encodeProcessObs(snapshot.lastWatchdog))
         put("lastAdbd", encodePidObs(snapshot.lastAdbd))
+        put("lastAdbdIdentity", IdentityWitnessPlan.encodeProcessObs(snapshot.lastAdbdIdentity))
+        put("lastSystemServer", IdentityWitnessPlan.encodeProcessObs(snapshot.lastSystemServer))
+        put("preRecoveryLogcat", kotlinx.serialization.json.JsonArray(snapshot.preRecoveryLogcat.map(::JsonPrimitive)))
+        put("preRecoveryCapturedAtMs", snapshot.preRecoveryCapturedAtMs?.let(::JsonPrimitive) ?: JsonNull)
+        put("preRecoveryLaunch", snapshot.preRecoveryLaunch?.let(::encodeLaunch) ?: JsonNull)
+        put("attribution", buildJsonObject {
+            put("status", "unresolved")
+            val missing = buildList {
+                if (snapshot.preRecoveryLogcat.isEmpty()) add("pre_recovery_logcat_window")
+                if (snapshot.lastServer !is WitnessObs.Seen) add("last_server_identity")
+                if (snapshot.lastWatchdog !is WitnessObs.Seen) add("last_watchdog_identity")
+                if (snapshot.lastAdbdIdentity !is WitnessObs.Seen) add("last_adbd_start_ticks")
+                if (snapshot.lastSystemServer !is WitnessObs.Seen) add("last_system_server_identity")
+                if (snapshot.harvest == null) add("post_detection_harvest")
+                if (snapshot.preRecoveryLaunch?.waitStatus == null && snapshot.harvest?.launch?.waitStatus == null) {
+                    add("supervised_launch_wait_status")
+                }
+                add("verified_exit_cause")
+            }
+            put("missingEvidence", kotlinx.serialization.json.JsonArray(missing.map(::JsonPrimitive)))
+        })
         put("settingsNow", buildJsonObject {
             put("adbWifiEnabled", snapshot.settingsNow.adbWifiEnabled?.let(::JsonPrimitive) ?: JsonNull)
             put("adbEnabled", snapshot.settingsNow.adbEnabled?.let(::JsonPrimitive) ?: JsonNull)
@@ -264,8 +304,24 @@ internal object DeathWitnessPlan {
             harvest = (root["harvest"] as? JsonObject)?.let { decodeHarvest(it) },
             trigger = DeathTrigger.fromWire(root["trigger"]?.jsonPrimitive?.contentOrNull),
             stagedAtMs = root["stagedAtMs"]?.jsonPrimitive?.longOrNull,
+            lastAdbdIdentity = IdentityWitnessPlan.decodeProcessObs(root["lastAdbdIdentity"]),
+            lastSystemServer = IdentityWitnessPlan.decodeProcessObs(root["lastSystemServer"]),
+            preRecoveryLogcat = (root["preRecoveryLogcat"] as? kotlinx.serialization.json.JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull } ?: emptyList(),
+            preRecoveryCapturedAtMs = (root["preRecoveryCapturedAtMs"] as? JsonPrimitive)?.longOrNull,
+            preRecoveryLaunch = (root["preRecoveryLaunch"] as? JsonObject)?.let(::decodeLaunch),
         )
     }
+
+    private fun encodeLaunch(evidence: DeathLaunchEvidence): JsonObject = buildJsonObject {
+        put("waitStatus", evidence.waitStatus?.let(::JsonPrimitive) ?: JsonNull)
+        put("stderr", evidence.stderr?.let(::JsonPrimitive) ?: JsonNull)
+    }
+
+    private fun decodeLaunch(root: JsonObject): DeathLaunchEvidence = DeathLaunchEvidence(
+        waitStatus = (root["waitStatus"] as? JsonPrimitive)?.contentOrNull,
+        stderr = (root["stderr"] as? JsonPrimitive)?.contentOrNull,
+    )
 
     private fun encodeHarvest(harvest: DeathHarvest): JsonObject = buildJsonObject {
         put("harvestedAtMs", harvest.harvestedAtMs)
@@ -275,6 +331,7 @@ internal object DeathWitnessPlan {
         put("serverCgroup", harvest.serverCgroup?.let(::JsonPrimitive) ?: JsonNull)
         put("adbdCgroup", harvest.adbdCgroup?.let(::JsonPrimitive) ?: JsonNull)
         put("wifiRecLines", kotlinx.serialization.json.JsonArray(harvest.wifiRecLines.map(::JsonPrimitive)))
+        put("launch", harvest.launch?.let(::encodeLaunch) ?: JsonNull)
     }
 
     private fun decodeHarvest(obj: JsonObject): DeathHarvest? {
@@ -289,6 +346,7 @@ internal object DeathWitnessPlan {
             serverCgroup = obj["serverCgroup"]?.jsonPrimitive?.contentOrNull,
             adbdCgroup = obj["adbdCgroup"]?.jsonPrimitive?.contentOrNull,
             wifiRecLines = lines("wifiRecLines"),
+            launch = (obj["launch"] as? JsonObject)?.let(::decodeLaunch),
         )
     }
 
@@ -337,9 +395,13 @@ internal object DeathWitnessPlan {
      */
     fun mergeSnapshot(stored: DeathSnapshot?, incoming: DeathSnapshot): DeathSnapshot {
         if (stored == null || stored.detectedAtMs != incoming.detectedAtMs) return incoming
-        val trigger = if (stored.trigger == DeathTrigger.BINDER_DEAD || incoming.trigger == DeathTrigger.BINDER_DEAD) {
-            DeathTrigger.BINDER_DEAD
-        } else DeathTrigger.INSURANCE
+        val trigger = when {
+            stored.trigger == DeathTrigger.BINDER_DEAD || incoming.trigger == DeathTrigger.BINDER_DEAD ->
+                DeathTrigger.BINDER_DEAD
+            stored.trigger == DeathTrigger.IDENTITY_TRANSITION || incoming.trigger == DeathTrigger.IDENTITY_TRANSITION ->
+                DeathTrigger.IDENTITY_TRANSITION
+            else -> DeathTrigger.INSURANCE
+        }
         val harvest = incoming.harvest ?: stored.harvest
         val staged = listOfNotNull(
             incoming.stagedAtMs?.takeIf { incoming.trigger == trigger },
@@ -350,6 +412,11 @@ internal object DeathWitnessPlan {
             pendingHarvest = harvest == null && stored.pendingHarvest && incoming.pendingHarvest,
             harvest = harvest,
             stagedAtMs = staged,
+            preRecoveryLogcat = mergeLogcatSpool(
+                stored.preRecoveryLogcat, incoming.preRecoveryLogcat, incoming.detectedAtMs,
+            ),
+            preRecoveryCapturedAtMs = stored.preRecoveryCapturedAtMs ?: incoming.preRecoveryCapturedAtMs,
+            preRecoveryLaunch = stored.preRecoveryLaunch ?: incoming.preRecoveryLaunch,
         )
     }
 
@@ -360,8 +427,63 @@ internal object DeathWitnessPlan {
      */
     fun captureAction(newest: DeathSnapshot?, nowMs: Long, trigger: DeathTrigger, windowMs: Long): DeathCaptureAction = when {
         newest == null || nowMs - newest.detectedAtMs >= windowMs -> DeathCaptureAction.CAPTURE
+        trigger == DeathTrigger.IDENTITY_TRANSITION && nowMs > newest.detectedAtMs -> DeathCaptureAction.CAPTURE
+        trigger == DeathTrigger.BINDER_DEAD && newest.trigger == DeathTrigger.IDENTITY_TRANSITION -> DeathCaptureAction.CAPTURE
         trigger == DeathTrigger.BINDER_DEAD && newest.trigger == DeathTrigger.INSURANCE -> DeathCaptureAction.UPGRADE_TO_DEATH
         else -> DeathCaptureAction.SKIP
+    }
+
+    // ---- Rolling pre-recovery logcat spool -------------------------------------
+
+    fun buildLogcatSpoolCommand(nowMs: Long): String {
+        val from = Instant.ofEpochMilli(nowMs - HARVEST_LOGCAT_BEFORE_MS)
+            .atZone(ZoneId.systemDefault()).format(LOGCAT_TIME_FORMAT)
+        return "set -o pipefail; timeout 5 logcat -b main -b system -b events -b crash -d -v epoch -T \"$from\" 2>/dev/null | " +
+            "{ grep -iE 'adbd|AdbDebuggingManager|shizuku|system_server|wifi|lmkd|am_kill|am_crash' || [ \"\$?\" -eq 1 ]; } | " +
+            "tail -c $SPOOL_MAX_BYTES"
+    }
+
+    /** Keep the bounded, deduplicated interval ending at the actual event time. */
+    fun mergeLogcatSpool(previous: List<String>, fresh: List<String>, throughMs: Long): List<String> {
+        val window = (throughMs - HARVEST_LOGCAT_BEFORE_MS)..throughMs
+        val entries = (previous + fresh).distinct().mapNotNull { line ->
+            val stamp = EPOCH_STAMP.find(line) ?: return@mapNotNull null
+            val seconds = stamp.groupValues[1].toLong()
+            val millis = stamp.groupValues[2].toLong()
+            val atMs = seconds * 1_000 + millis
+            if (atMs in window) atMs to line else null
+        }
+        return capLines(entries.sortedBy { it.first }.map { it.second }, SPOOL_MAX_LINES, SPOOL_MAX_BYTES)
+    }
+
+    /**
+     * Preserve the current supervisor artifacts before a new start can replace them.
+     * Encode the files independently so stderr cannot inject a section marker.
+     */
+    fun buildLaunchEvidenceCommand(): String =
+        "echo $SECTION_LAUNCH; " +
+            "printf '%s' status=; tail -c $LAUNCH_STATUS_BYTES ${ShizukuHealPlan.START_STATUS_FILE} 2>/dev/null | base64 | tr -d '\\n'; echo; " +
+            "printf '%s' stderr=; tail -c $LAUNCH_STDERR_BYTES ${ShizukuHealPlan.START_EVIDENCE_FILE} 2>/dev/null | base64 | tr -d '\\n'; echo"
+
+    fun parseLaunchEvidence(output: String): DeathLaunchEvidence? {
+        val section = output.lineSequence().dropWhile { it.trim() != SECTION_LAUNCH }.drop(1)
+        return parseLaunchLines(section)
+    }
+
+    private fun parseLaunchLines(lines: Sequence<String>): DeathLaunchEvidence? {
+        val fields = lines.take(2).associate { it.substringBefore('=') to it.substringAfter('=', "") }
+        fun text(key: String, maxBytes: Int): String? {
+            val encoded = fields[key]?.takeIf { it.isNotBlank() && it.length <= (maxBytes + 2) / 3 * 4 }
+                ?: return null
+            return try {
+                java.util.Base64.getDecoder().decode(encoded).takeIf { it.size <= maxBytes }?.decodeToString()
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+        }
+        val waitStatus = text("status", LAUNCH_STATUS_BYTES)
+        val stderr = text("stderr", LAUNCH_STDERR_BYTES)
+        return if (waitStatus != null || stderr != null) DeathLaunchEvidence(waitStatus, stderr) else null
     }
 
     // ---- Post-recovery harvest --------------------------------------------------
@@ -378,7 +500,7 @@ internal object DeathWitnessPlan {
             .atZone(JST).format(LOGCAT_TIME_FORMAT)
         return "echo $SECTION_LOGCAT; " +
             "logcat -d -v threadtime -T \"$logcatFrom\" 2>/dev/null | " +
-            "grep -iE 'adbd|AdbDebuggingManager|shizuku|wifi' | tail -n $HARVEST_LOGCAT_MAX_LINES; " +
+            "grep -iE 'adbd|AdbDebuggingManager|shizuku|wifi' | tail -n $HARVEST_LOGCAT_MAX_LINES | tail -c 24576; " +
             "echo $SECTION_IDENT; " +
             "sp=\$(pidof shizuku_server 2>/dev/null | cut -d' ' -f1); " +
             "case \"\$sp\" in ''|0|*[!0-9]*) sp=;; esac; " +
@@ -394,7 +516,8 @@ internal object DeathWitnessPlan {
             "ac=\$(grep '^0::' \"/proc/\$ap/cgroup\" 2>/dev/null | head -n 1); fi; " +
             "echo \"srv=\$sp:\$st cg=\$sc\"; echo \"adbd=\$ap:\$at cg=\$ac\"; " +
             "echo $SECTION_WIFI; " +
-            "dumpsys wifi 2>/dev/null | grep 'rec\\[' | tail -n 400"
+            "dumpsys wifi 2>/dev/null | grep 'rec\\[' | tail -n 400 | tail -c 16384; " +
+            buildLaunchEvidenceCommand()
     }
 
     /**
@@ -409,7 +532,7 @@ internal object DeathWitnessPlan {
         for (raw in output.lineSequence()) {
             val line = raw.trimEnd()
             when (line.trim()) {
-                SECTION_LOGCAT, SECTION_IDENT, SECTION_WIFI -> {
+                SECTION_LOGCAT, SECTION_IDENT, SECTION_WIFI, SECTION_LAUNCH -> {
                     current = sections.getOrPut(line.trim()) { mutableListOf() }
                 }
                 else -> current?.add(line)
@@ -448,6 +571,7 @@ internal object DeathWitnessPlan {
             serverCgroup = serverCgroup,
             adbdCgroup = adbdCgroup,
             wifiRecLines = wifi,
+            launch = sections[SECTION_LAUNCH]?.asSequence()?.let(::parseLaunchLines),
         )
     }
 
@@ -485,6 +609,21 @@ internal object DeathWitnessPlan {
         val target = "$STAGE_DIR/${snapshotFileName(detectedAtMs)}"
         return "mkdir -p $STAGE_DIR && printf %s '$base64Snapshot' | base64 -d > $target.tmp && " +
             "mv -f $target.tmp $target"
+    }
+
+    /** Keep shell arguments bounded even when both the rolling and post-detection windows are full. */
+    fun buildStageCommands(base64Snapshot: String, detectedAtMs: Long): List<String> {
+        val chunkSize = 32 * 1024
+        if (base64Snapshot.length <= chunkSize) return listOf(buildStageCommand(base64Snapshot, detectedAtMs))
+        require(base64Snapshot.matches(Regex("[A-Za-z0-9+/=]+")))
+        val target = "$STAGE_DIR/${snapshotFileName(detectedAtMs)}"
+        val parts = base64Snapshot.chunked(chunkSize)
+        return parts.mapIndexed { index, chunk ->
+            val prepare = if (index == 0) "mkdir -p $STAGE_DIR && " else ""
+            val redirect = if (index == 0) ">" else ">>"
+            val publish = if (index == parts.lastIndex) " && mv -f $target.tmp $target" else ""
+            "${prepare}printf %s '$chunk' | base64 -d $redirect $target.tmp$publish"
+        }
     }
 
     // ---- WitnessObs JSON (same shapes as IdentityWitnessPlan) -------------------
@@ -552,5 +691,6 @@ internal object DeathWitnessPlan {
     private val LINE_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ISO_OFFSET_DATE_TIME
     private val LOGCAT_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss.SSS")
     private val REC_STAMP_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss")
+    private val EPOCH_STAMP = Regex("""^\s*(\d{9,11})\.(\d{3})\s""")
     private val REC_STAMP_REGEX = Regex("""\d{2}-\d{2} \d{2}:\d{2}:\d{2}""")
 }

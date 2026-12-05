@@ -167,7 +167,7 @@ class ShellySaveDraftReceiver : BroadcastReceiver() {
     private class Checks(
         val parsed: SaveDraftRequestParser.Parsed,
         val onboarded: Boolean,
-        val virtualDisplayReady: Boolean,
+        val displayAdmission: ShizukuAdmission?,
         val locked: Boolean,
         /** Read on the worker: accessibility and VD readiness checks never block the answer on main. */
         val chromeInFront: Boolean,
@@ -184,7 +184,15 @@ class ShellySaveDraftReceiver : BroadcastReceiver() {
         val parsed = ShellySaveDraft.readRequest(target.site, target.requestSha256) {
             readFile(app.contentResolver, uri, window)
         }
-        val virtualDisplayReady = probeVirtualDisplayReady(app)
+        val readinessObserved = if (McpMaintenance.active == null) {
+            parsed is SaveDraftRequestParser.Parsed.Ok && !window.isExpired() &&
+                kotlinx.coroutines.runBlocking {
+                    ShizukuReadiness.refreshForStandaloneDraft(app) { !window.isExpired() }
+                }
+        } else {
+            true
+        }
+        val displayAdmission = if (readinessObserved) ShizukuReadiness.verifyForAdmission() else null
         val chromeInFront = try {
             kotlinx.coroutines.runBlocking { AgentService.instance?.isChromeInFront() != false }
         } catch (e: Throwable) {
@@ -193,7 +201,7 @@ class ShellySaveDraftReceiver : BroadcastReceiver() {
         return Checks(
             parsed = parsed,
             onboarded = OnboardingStore(app).isCompleted,
-            virtualDisplayReady = virtualDisplayReady,
+            displayAdmission = displayAdmission,
             locked = app.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false,
             chromeInFront = chromeInFront,
             window = window,
@@ -218,7 +226,7 @@ class ShellySaveDraftReceiver : BroadcastReceiver() {
                 accessibilityConnected = service != null,
                 onboardingCompleted = checks.onboarded,
                 sessionBusy = service?.isInternalIntakeBusy() == true || !claimed,
-                virtualDisplayReady = checks.virtualDisplayReady,
+                virtualDisplayReady = ShizukuReadiness.canAdmit(checks.displayAdmission),
                 deviceLocked = checks.locked,
                 chromeInFront = checks.chromeInFront,
             )

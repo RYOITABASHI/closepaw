@@ -151,26 +151,23 @@ internal class ShizukuDisplayTransport(
                 }
         }
 
-        fun releaseVirtualDisplay(displayId: Int) {
-                if (displayId < 0) return
-                try {
+        fun releaseVirtualDisplay(displayId: Int): Boolean {
+                if (displayId < 0) return false
+                val callback = displayCallbacks[displayId] ?: return false
+                return try {
                         val proxy = proxyProvider.displayManagerProxy()
-                        val callback = displayCallbacks[displayId]
-                        if (callback != null) {
-                                val method =
-                                        proxy.javaClass.getMethod(
-                                                "releaseVirtualDisplay",
-                                                IVirtualDisplayCallback::class.java
-                                        )
-                                method.invoke(proxy, callback)
-                        } else {
-                                Log.w(TAG, "No callback token for display $displayId, skipping release")
-                        }
+                        val method = proxy.javaClass.getMethod(
+                                "releaseVirtualDisplay",
+                                IVirtualDisplayCallback::class.java
+                        )
+                        method.invoke(proxy, callback)
                         displayCallbacks.remove(displayId)
                         imePolicyAtCreation.remove(displayId)
                         Log.d(TAG, "Released virtual display $displayId")
+                        true
                 } catch (e: Exception) {
                         Log.e(TAG, "Failed to release virtual display $displayId", e)
+                        false
                 }
         }
 

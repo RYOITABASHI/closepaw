@@ -43,7 +43,6 @@ internal object McpRunStatus {
 /** Service readiness and result callbacks for externally driven sessions. */
 internal class AgentServiceMcpBackend(
     private val app: Context,
-    private val adbChannel: AdbShellChannel,
 ) : McpBackend {
     @Volatile var brainStopHandler: ((String) -> Boolean)? = null
 
@@ -74,7 +73,7 @@ internal class AgentServiceMcpBackend(
     internal fun externalPrecheck(): (AgentService) -> ShellyBackgroundRun.Decision {
         val onboardingCompleted = OnboardingStore(app).isCompleted
         val canDrawOverlays = Settings.canDrawOverlays(app)
-        val virtualDisplayReady = probeVirtualDisplayReady(app, adbChannel)
+        val displayAdmission = ShizukuReadiness.verifyForAdmission()
         return { service ->
             ShellyBackgroundRun.precheck(
                 accessibilityConnected = AgentService.instance === service,
@@ -83,7 +82,7 @@ internal class AgentServiceMcpBackend(
                 // The external driver never calls ClosePaw's LLM.
                 credentialsMissing = false,
                 sessionBusy = service.isSessionBusy(),
-                virtualDisplayReady = virtualDisplayReady,
+                virtualDisplayReady = ShizukuReadiness.canAdmit(displayAdmission),
                 allowMainDisplay = false,
             )
         }
@@ -96,7 +95,7 @@ internal class AgentServiceMcpBackend(
         val settingOn = accessibilitySettingOn(app)
         return McpBackend.Status(
             version = BuildConfig.VERSION_NAME,
-            virtualDisplayReady = probeVirtualDisplayReady(app, adbChannel),
+            virtualDisplayReady = probeVirtualDisplayReady(),
             accessibilityReady = bound,
             accessibilitySettingOn = settingOn,
         )
@@ -169,11 +168,13 @@ internal object McpServerController {
         // determined state. (The manager also re-evaluates per tick, so
         // this is belt and braces for the birth pass itself.)
         runCatching { ai.closepaw.rpc.RpcResidency.sync(app) }
-        val backend = AgentServiceMcpBackend(app, channel)
+        val backend = AgentServiceMcpBackend(app)
         val brains = brainSessions ?: AgentServiceBrainSessions({ AgentService.instance }, backend, runStore)
             .also { brainSessions = it }
         brains.updateBackend(backend)
         backend.brainStopHandler = brains::stop
+        val deviceOps = McpDeviceOps(app) { line -> Log.i(AUDIT_TAG, line) }
+        val coordinatorOps by lazy { CoordinatorOperationTools(worker.coordinatorJournal, worker::checkRecovery) }
         val h = McpHandler(
             expectedToken = { token },
             registry = registry,
@@ -193,7 +194,12 @@ internal object McpServerController {
                 )
             },
             selfUpdate = SelfUpdate.mcpHook(app, channel),
-            typedOps = McpDeviceOps(app) { line -> Log.i(AUDIT_TAG, line) }::call,
+            typedOps = { name, args ->
+                when (name) {
+                    CoordinatorOperationTools.APPLY, CoordinatorOperationTools.QUERY -> coordinatorOps.call(name, args)
+                    else -> deviceOps.call(name, args)
+                }
+            },
             sessionOps = brains::handle,
             sessionResults = brains,
             sessionStartRefusal = brains::reportRefusedStart,
