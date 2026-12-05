@@ -207,6 +207,9 @@ class ShizukuClient {
         displayTransport.releaseVirtualDisplay(displayId)
     }
 
+    internal fun releaseVirtualDisplayVerified(displayId: Int): Boolean =
+        displayTransport.releaseVirtualDisplay(displayId)
+
     /**
      * Remove root tasks currently attached to a display before releasing that display.
      *

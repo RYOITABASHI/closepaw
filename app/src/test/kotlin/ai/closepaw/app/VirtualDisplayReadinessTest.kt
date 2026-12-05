@@ -5,43 +5,65 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VirtualDisplayReadinessTest {
+    private val oldBinder = Any()
+    private val newBinder = Any()
+    private val liveServer = ShizukuInventory.One(ShizukuServerIdentity.Present(42, 100))
+
     @Test
-    fun `unpaired disconnected without known port`() {
-        assertFalse(VirtualDisplayReadiness.isReady(paired = false, connected = false, hasKnownPort = false))
+    fun staleBinderCallbackCannotPublishAReadyReplacement() {
+        val state = ShizukuReadinessState<Any>()
+        state.advanceGeneration(1)
+        state.observeBinder(oldBinder)
+        val first = state.token()
+
+        state.observeBinder(newBinder)
+        val second = state.token()
+        assertFalse(state.observe(first, liveServer, authorized = true))
+        assertFalse(state.verifyDisplay(first, liveServer, verified = true))
+        assertTrue(state.observe(second, liveServer, authorized = true))
+        assertFalse(state.assess(newBinder).ready)
+        assertTrue(state.verifyDisplay(second, liveServer, verified = true))
+        assertTrue(state.assess(newBinder).ready)
     }
 
     @Test
-    fun `unpaired disconnected with known port`() {
-        assertFalse(VirtualDisplayReadiness.isReady(paired = false, connected = false, hasKnownPort = true))
+    fun unavailableInventoryCannotAdmitEvenWithLiveAuthorizedBinder() {
+        val state = ShizukuReadinessState<Any>()
+        state.observeBinder(newBinder)
+        val token = state.token()
+        assertTrue(state.observe(token, liveServer, authorized = true))
+        assertTrue(state.verifyDisplay(token, liveServer, verified = true))
+        assertTrue(state.assess(newBinder).ready)
+
+        assertTrue(state.observe(token, ShizukuInventory.Unavailable, authorized = true))
+        assertFalse(state.assess(newBinder).ready)
+        assertFalse(state.verifyDisplay(token, liveServer, verified = true))
     }
 
     @Test
-    fun `unpaired connected without known port`() {
-        assertFalse(VirtualDisplayReadiness.isReady(paired = false, connected = true, hasKnownPort = false))
+    fun writeGenerationChangeAndBinderDeathInvalidateVerification() {
+        val state = ShizukuReadinessState<Any>()
+        state.observeBinder(newBinder)
+        val token = state.token()
+        assertTrue(state.observe(token, liveServer, authorized = true))
+        assertTrue(state.verifyDisplay(token, liveServer, verified = true))
+        assertFalse(state.assess(null).ready)
+
+        state.advanceGeneration(1)
+        assertFalse(state.verifyDisplay(token, liveServer, verified = true))
+        assertFalse(state.assess(newBinder).ready)
     }
 
     @Test
-    fun `unpaired connected with known port`() {
-        assertFalse(VirtualDisplayReadiness.isReady(paired = false, connected = true, hasKnownPort = true))
-    }
-
-    @Test
-    fun `paired disconnected without known port`() {
-        assertFalse(VirtualDisplayReadiness.isReady(paired = true, connected = false, hasKnownPort = false))
-    }
-
-    @Test
-    fun `paired disconnected with known port`() {
-        assertTrue(VirtualDisplayReadiness.isReady(paired = true, connected = false, hasKnownPort = true))
-    }
-
-    @Test
-    fun `paired connected without known port`() {
-        assertTrue(VirtualDisplayReadiness.isReady(paired = true, connected = true, hasKnownPort = false))
-    }
-
-    @Test
-    fun `paired connected with known port`() {
-        assertTrue(VirtualDisplayReadiness.isReady(paired = true, connected = true, hasKnownPort = true))
+    fun authorizationLossRevokesVerification() {
+        val state = ShizukuReadinessState<Any>()
+        state.observeBinder(newBinder)
+        val token = state.token()
+        assertTrue(state.observe(token, liveServer, authorized = true))
+        assertTrue(state.verifyDisplay(token, liveServer, verified = true))
+        assertTrue(state.observe(token, liveServer, authorized = false))
+        assertFalse(state.assess(newBinder).ready)
+        assertTrue(state.observe(token, liveServer, authorized = true))
+        assertFalse(state.assess(newBinder).ready)
     }
 }

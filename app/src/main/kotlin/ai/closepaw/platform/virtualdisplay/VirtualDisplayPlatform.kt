@@ -15,6 +15,7 @@ import android.view.Surface
 import android.view.SurfaceView
 import android.view.accessibility.AccessibilityWindowInfo
 import ai.closepaw.adb.AdbShellChannel
+import ai.closepaw.app.ShizukuReadiness
 import ai.closepaw.model.ScreenSnapshot
 import ai.closepaw.model.ScreenSnapshotDebug
 import ai.closepaw.platform.ActionResult
@@ -156,7 +157,7 @@ class VirtualDisplayPlatform(
          *   0x400 = VIRTUAL_DISPLAY_FLAG_TRUSTED (hidden)
          *   0x800 = VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP (hidden)
          */
-        private const val DISPLAY_FLAGS = 0x1 or 0x8 or 0x40 or 0x200 or 0x400 or 0x800
+        internal const val DISPLAY_FLAGS = 0x1 or 0x8 or 0x40 or 0x200 or 0x400 or 0x800
 
         /**
          * WindowManager.DISPLAY_IME_POLICY_* (hidden). HIDE: an IME request from the VD shows no
@@ -352,6 +353,14 @@ class VirtualDisplayPlatform(
             throw IllegalStateException(reason)
         }
         arbiter.withLifecycleTransition { previous ->
+            val admission = if (sessionConfig.unattended) {
+                withContext(Dispatchers.IO) { ShizukuReadiness.verifyForAdmission() }
+                    ?: run {
+                        val reason = "Shizuku generation is not ready for virtual display"
+                        if (isStopped) startFailure = reason
+                        throw IllegalStateException(reason)
+                    }
+            } else null
             if (previous is VdState.Running && canReuseDisplay(previous)) {
                 // A new run (Hot Idle follow-up) needs the VD: a deferred display-0 restore is
                 // executed and CONFIRMED first (bounded retry), so the run never starts with the
@@ -374,7 +383,12 @@ class VirtualDisplayPlatform(
                         )
                     }
                 }
-                if (canReuseDisplay(previous)) return@withLifecycleTransition
+                if (canReuseDisplay(previous)) {
+                    check(!sessionConfig.unattended || ShizukuReadiness.canAdmit(admission)) {
+                        "Shizuku generation changed before virtual display reuse"
+                    }
+                    return@withLifecycleTransition
+                }
             }
 
             startFailure = null
@@ -384,6 +398,10 @@ class VirtualDisplayPlatform(
                 val remaining = healWaitDeadline - SystemClock.elapsedRealtime()
                 if (!ShizukuHealGate.awaitHealIdle(remaining)) {
                     throw IllegalStateException("Shizuku heal in flight; virtual display start deferred")
+                }
+
+                check(!sessionConfig.unattended || ShizukuReadiness.canAdmit(admission)) {
+                    "Shizuku generation changed before virtual display activation"
                 }
 
                 // Clean up leaked resources from a Broken state before allocating new ones
@@ -420,6 +438,7 @@ class VirtualDisplayPlatform(
                         )
 
                 val helperToken = taskHelperOwnership.mint()
+                val displayBinder = Shizuku.getBinder()
                 var id = Display.INVALID_DISPLAY
                 try {
                     val optionalFlags = vdOptionalDisplayFlags(
@@ -465,18 +484,16 @@ class VirtualDisplayPlatform(
 
                     val listener =
                             Shizuku.OnBinderDeadListener {
-                                Log.e(TAG, "Shizuku binder died! displayId=$id")
-                                // Take the Broken transition and capture the ownership
-                                // token as one atomic step: captureAfterTransition runs
-                                // markBroken and the capture under the ownership monitor,
-                                // so no start() mint and no helper publish can interleave
-                                // between them. The token names exactly the generation
-                                // the transition broke — if a restart already minted,
-                                // that generation; if it mints later, the ending one,
-                                // which the deferred close then cannot confuse with
-                                // the replacement.
-                                val closeToken = taskHelperOwnership.captureAfterTransition {
+                                if (displayBinder?.isBinderAlive != false) return@OnBinderDeadListener
+                                val closeToken = synchronized(taskHelperOwnership) {
+                                    // A queued SDK callback must belong to this display's binder
+                                    // and lifecycle generation before it can break the display.
+                                    if (taskHelperOwnership.capture().generation != helperToken.generation) {
+                                        return@OnBinderDeadListener
+                                    }
+                                    Log.e(TAG, "Shizuku binder died! displayId=$id")
                                     arbiter.markBroken("Shizuku binder died")
+                                    taskHelperOwnership.capture()
                                 }
                                 val broken = arbiter.state as? VdState.Broken
                                 if (broken != null) {
@@ -498,9 +515,10 @@ class VirtualDisplayPlatform(
                     // display and only recorded its state: apply the latest one now.
                     reconcileImePolicy(id)
                     delay(SURFACE_READY_DELAY_MS)
-                    check(arbiter.state is VdState.Running && owner?.connection?.isAlive != false) {
-                        "Virtual display lost during startup"
-                    }
+                    check(arbiter.state is VdState.Running && owner?.connection?.isAlive != false &&
+                        displayBinder?.isBinderAlive != false &&
+                        (!sessionConfig.unattended || ShizukuReadiness.canAdmit(admission))
+                    ) { "Virtual display lost during startup" }
                     hasRunDisplay = true
                     startFailure = null
                     startTaskObservation(helperToken)
