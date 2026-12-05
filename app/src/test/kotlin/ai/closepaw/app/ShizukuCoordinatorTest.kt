@@ -51,6 +51,24 @@ class ShizukuCoordinatorTest {
         assertEquals(listOf("start"), File(fixture, "starts").readLines())
     }
 
+    @Test fun generatedScriptsParseWithoutSubstitutingTheLauncher() {
+        assumeTrue(File("/proc/uptime").canRead())
+        val authority = "ai.closepaw.mcpcredential"
+        val nonce = "a".repeat(32)
+        val scripts = listOf(
+            ShizukuHealPlan.buildHealCommand(authority, nonce),
+            HealWatchdogPlan.launchCommand(HealWatchdogPlan.script(authority)),
+            SelfRestartPlan.buildCommand(
+                "ai.closepaw", AccessibilityServiceSetting.AGENT, authority = authority, permitToken = nonce,
+            ),
+        )
+        for (script in scripts) {
+            val process = ProcessBuilder("sh", "-n", "-c", script).redirectErrorStream(true).start()
+            assertTrue(process.waitFor(5, TimeUnit.SECONDS))
+            assertEquals(process.inputStream.bufferedReader().use { it.readText() }, 0, process.exitValue())
+        }
+    }
+
     @Test fun intervalDenialKeepsIncidentOpenUntilItsAbsoluteDeadline() {
         val now = 100_000_000L
         val previous = now - 60_000

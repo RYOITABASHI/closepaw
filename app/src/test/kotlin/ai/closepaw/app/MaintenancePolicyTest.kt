@@ -423,7 +423,9 @@ class MaintenancePolicyTest {
     @Test fun watchdogLaunchIsSingleInstanceAndDetached() {
         val cmd = HealWatchdogPlan.launchCommand("sleep 1")
         assertEquals(true, cmd.contains("if matches ${HealWatchdogPlan.NAME}; then echo"))
-        assertEquals(true, cmd.contains("if matches closepaw-heal-watchdog-v1 || matches closepaw-heal-watchdog-v2; then kill -TERM"))
+        assertEquals(true, cmd.contains("if matches closepaw-heal-watchdog-v1 || matches closepaw-heal-watchdog-v2; then"))
+        assertEquals(true, cmd.contains("kill -TERM"))
+        assertEquals(true, cmd.contains("timeout 21 sh -c 'flock 9'"))
         assertEquals(true, cmd.contains("( nohup setsid sh -c 'sleep 1' ${HealWatchdogPlan.NAME}"))
         assertEquals(true to 123, HealWatchdogPlan.parseLaunch("WATCHDOG_STARTED 123\n"))
         assertEquals(false to 456, HealWatchdogPlan.parseLaunch("WATCHDOG_RUNNING 456\n"))
