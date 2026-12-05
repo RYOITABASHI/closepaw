@@ -20,6 +20,10 @@
     <string name="rpc_enroll_success">登録しました。RPCチャネルを有効にしました。</string>
     <string name="rpc_enroll_failed">登録に失敗しました。接続先、CA証明書、トークンを確認して再試行してください。</string>
     <string name="rpc_endpoint_invalid">接続先またはCA証明書が正しくありません。</string>
+    <string name="rpc_endpoint_edit_title">接続先の変更</string>
+    <string name="rpc_endpoint_edit_hint">接続先を更新しても、登録済みのIDは変わりません。</string>
+    <string name="rpc_endpoint_save_button">接続先を保存</string>
+    <string name="rpc_endpoint_saved">接続先を保存しました。RPCチャネルは新しい接続先へ再接続します。</string>
     <string name="rpc_token_stale">登録トークンが10分の有効期間を過ぎています。VMで新しいトークンを発行して再試行してください。</string>
     <string name="rpc_already_enrolled">この端末には登録済みのIDがあります。</string>
     <string name="rpc_identity_rig">リグ: %1$s</string>

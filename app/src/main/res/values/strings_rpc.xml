@@ -20,6 +20,10 @@
     <string name="rpc_enroll_success">Enrolled. The RPC channel is enabled.</string>
     <string name="rpc_enroll_failed">Enrollment failed. Check the endpoint, CA certificate and token, then try again.</string>
     <string name="rpc_endpoint_invalid">The endpoint or CA certificate is invalid.</string>
+    <string name="rpc_endpoint_edit_title">Change endpoint</string>
+    <string name="rpc_endpoint_edit_hint">Updating the endpoint does not change the enrolled identity.</string>
+    <string name="rpc_endpoint_save_button">Save endpoint</string>
+    <string name="rpc_endpoint_saved">Endpoint saved. The RPC channel reconnects to the new endpoint.</string>
     <string name="rpc_token_stale">The registration token is outside its 10-minute window. Issue a new token on the VM and try again.</string>
     <string name="rpc_already_enrolled">This device already has an enrolled identity.</string>
     <string name="rpc_identity_rig">Rig: %1$s</string>

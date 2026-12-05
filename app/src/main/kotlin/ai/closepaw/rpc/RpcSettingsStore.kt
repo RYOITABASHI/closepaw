@@ -18,7 +18,7 @@ data class RpcEndpoint(val channelUrl: String, val caCertificateDerBase64: Strin
     internal fun httpsUrl(): HttpUrl {
         require(channelUrl.startsWith("wss://"))
         return ("https://" + channelUrl.removePrefix("wss://")).toHttpUrl().also {
-            require(it.port == 443 && it.username.isEmpty() && it.password.isEmpty() &&
+            require(it.username.isEmpty() && it.password.isEmpty() &&
                 it.query == null && it.fragment == null)
         }
     }

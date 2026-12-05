@@ -41,8 +41,8 @@ import kotlinx.coroutines.withContext
  * "RPC" settings section: owner activation for the device-originated RPC channel
  * (design §5.5). Enrollment is one-shot — [RpcEnrollment.enroll] refuses once an
  * identity exists — so once [RpcSettingsStore.enrolledIdentity] is present this
- * section shows the enrolled identity and the enable switch only; there is no
- * re-enroll or reset path here.
+ * section shows the enrolled identity, the enable switch and an endpoint
+ * repoint form; there is no re-enroll or reset path here.
  *
  * Token hygiene: the registration token lives only in plain [remember] state
  * (never rememberSaveable, never persisted, never logged), is snapshotted into
@@ -85,6 +85,7 @@ private fun RpcChannelCard() {
     }
 
     val enrolledMessage = stringResource(R.string.rpc_enroll_success)
+    val endpointSavedMessage = stringResource(R.string.rpc_endpoint_saved)
 
     fun reload() {
         scope.launch {
@@ -152,6 +153,36 @@ private fun RpcChannelCard() {
         }
     }
 
+    fun repoint(url: String, ca: String) {
+        if (busy) return
+        busy = true
+        errorRes = 0
+        noticeRes = 0
+        val urlSnapshot = url
+        val caSnapshot = ca
+        scope.launch {
+            val failureRes = withContext(Dispatchers.IO) {
+                val store = RpcSettingsStore(context)
+                try {
+                    RpcEndpoint(urlSnapshot.trim(), normalizeCaCertificateInput(caSnapshot))
+                        .also { store.setEndpoint(it) }
+                } catch (e: Exception) {
+                    return@withContext R.string.rpc_endpoint_invalid
+                }
+                McpServerController.sync(context)
+                0
+            }
+            reload()
+            busy = false
+            if (failureRes == 0) {
+                noticeRes = R.string.rpc_endpoint_saved
+                Toast.makeText(context, endpointSavedMessage, Toast.LENGTH_SHORT).show()
+            } else {
+                errorRes = failureRes
+            }
+        }
+    }
+
     val status = when {
         busy -> ToolStatusUi(
             label = stringResource(R.string.rpc_status_enrolling_label),
@@ -198,6 +229,8 @@ private fun RpcChannelCard() {
                 endpoint = savedEndpoint,
                 noticeRes = noticeRes,
                 errorRes = errorRes,
+                busy = busy,
+                onRepoint = { url, ca -> repoint(url, ca) },
             )
         }
     }
@@ -301,11 +334,19 @@ private fun RpcIdentityDetails(
     endpoint: RpcEndpoint?,
     @StringRes noticeRes: Int,
     @StringRes errorRes: Int,
+    busy: Boolean,
+    onRepoint: (String, String) -> Unit,
 ) {
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = MaterialTheme.colorScheme.primary,
+        unfocusedBorderColor = MaterialTheme.colorScheme.outline,
+    )
     val expires = remember(identity.notAfterEpochMs) {
         SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(identity.notAfterEpochMs))
     }
+    var repointUrl by remember(endpoint) { mutableStateOf(endpoint?.channelUrl ?: "") }
+    var repointCa by remember(endpoint) { mutableStateOf(endpoint?.caCertificateDerBase64 ?: "") }
     Column(verticalArrangement = Arrangement.spacedBy(MaterialTheme.closePaw.spacing.sm)) {
         if (noticeRes != 0) {
             Text(
@@ -348,6 +389,46 @@ private fun RpcIdentityDetails(
             style = MaterialTheme.typography.bodySmall,
             color = secondary,
         )
+        Text(
+            text = stringResource(R.string.rpc_endpoint_edit_title),
+            style = MaterialTheme.typography.bodySmall,
+            color = secondary,
+        )
+        OutlinedTextField(
+            value = repointUrl,
+            onValueChange = { repointUrl = it },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text(stringResource(R.string.rpc_endpoint_label)) },
+            placeholder = { Text(stringResource(R.string.rpc_endpoint_placeholder)) },
+            singleLine = true,
+            enabled = !busy,
+            shape = MaterialTheme.shapes.small,
+            colors = fieldColors,
+            textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+        )
+        OutlinedTextField(
+            value = repointCa,
+            onValueChange = { repointCa = it },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text(stringResource(R.string.rpc_ca_label)) },
+            minLines = 3,
+            maxLines = 6,
+            enabled = !busy,
+            shape = MaterialTheme.shapes.small,
+            colors = fieldColors,
+            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+        )
+        Text(
+            text = stringResource(R.string.rpc_endpoint_edit_hint),
+            style = MaterialTheme.typography.bodySmall,
+            color = secondary,
+        )
+        Button(
+            onClick = { onRepoint(repointUrl, repointCa) },
+            enabled = !busy && repointUrl.isNotBlank() && repointCa.isNotBlank(),
+        ) {
+            Text(stringResource(R.string.rpc_endpoint_save_button))
+        }
     }
 }
 
