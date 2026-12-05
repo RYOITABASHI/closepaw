@@ -27,6 +27,7 @@ data class McpHttpRequest(
     val path: String,
     val headers: Map<String, String>,
     val body: String,
+    val loopbackPeer: Boolean = false,
 )
 
 /** [body] null = no body (202 / DELETE). Always JSON when present. */
@@ -145,14 +146,19 @@ class McpHandler(
             return jsonResponse(400, rpcError(msg?.get("id") ?: JsonNull, INVALID_REQUEST, "invalid JSON-RPC request"))
         }
         return try {
-            dispatch(msg, method, req.headers)
+            dispatch(msg, method, req.headers, req.loopbackPeer)
         } catch (e: Exception) {
             audit("mcp method=$method outcome=internal_error(${e.javaClass.simpleName})")
             jsonResponse(500, rpcError(msg["id"] ?: JsonNull, INTERNAL_ERROR, "internal error"))
         }
     }
 
-    private fun dispatch(msg: JsonObject, method: String, headers: Map<String, String>): McpHttpResponse {
+    private fun dispatch(
+        msg: JsonObject,
+        method: String,
+        headers: Map<String, String>,
+        loopbackPeer: Boolean,
+    ): McpHttpResponse {
         val id = msg["id"] ?: JsonNull
         val isNotification = !msg.containsKey("id")
         val params = msg["params"] as? JsonObject
@@ -197,6 +203,12 @@ class McpHandler(
                 if (name == null || name !in toolNames) {
                     audit("mcp tool=${sanitize(name)} handle=- outcome=unknown_tool")
                     return jsonResponse(200, rpcError(id, INVALID_PARAMS, "unknown tool: ${sanitize(name)}"))
+                }
+                if ((name == CoordinatorOperationTools.APPLY || name == CoordinatorOperationTools.QUERY) &&
+                    !loopbackPeer
+                ) {
+                    audit("mcp tool=$name handle=- outcome=loopback_required")
+                    return jsonResponse(403, rpcError(id, INVALID_REQUEST, "coordinator requires device loopback"))
                 }
                 val arguments = params?.get("arguments")
                 if (name == TOOL_SELF_UPDATE && arguments != null && arguments !is JsonObject) {

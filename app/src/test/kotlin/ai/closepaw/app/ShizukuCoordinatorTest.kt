@@ -18,23 +18,36 @@ class ShizukuCoordinatorTest {
         val prerequisites = ProcessBuilder("sh", "-c", "command -v flock").start()
         assumeTrue(prerequisites.waitFor() == 0)
         val fixture = temporary.newFolder()
+        val proc = File(fixture, "proc/42").apply { mkdirs() }
+        File(proc, "stat").writeText("42 (shizuku_server) S ${"0 ".repeat(18)}172\n")
+        File(proc, "cmdline").writeBytes("shizuku_server\u0000".toByteArray())
         val directory = SelfRestartPlan.shellQuote(fixture.absolutePath)
-        val command = ShizukuHealPlan.buildHealCommand("ai.closepaw.mcpcredential")
+        val command = ShizukuHealPlan.buildHealCommand("ai.closepaw.mcpcredential", "a".repeat(32))
             .replace("/data/local/tmp", "\$test_dir")
-            .replace(ShizukuInventory.PROBE_COMMAND, "if [ -f \"\$test_dir/live\" ]; then echo '42 172'; else echo ABSENT; fi")
+            .replace("/proc/\$pid/", "\$test_dir/proc/\$pid/")
             .replace(ShizukuHealPlan.RESOLVE_INSTALL_FRAGMENT, "lib=fixture")
-            .replace(HealWatchdogPlan.startAuthorization("ai.closepaw.mcpcredential", requireActive = true), "true")
+            .replace(HealWatchdogPlan.authorization(
+                "ai.closepaw.mcpcredential", HealWatchdogPlan.START_METHOD, "a".repeat(32),
+            ), "true")
             .replace(ShizukuHealPlan.EXTRACTED_START_COMMAND.replace("/data/local/tmp", "\$test_dir"),
                 "echo start >> \"\$test_dir/starts\"; touch \"\$test_dir/live\"; " +
                     "echo \"\$attempt 42\" > \"\$test_dir/closepaw-shizuku-launch.status\"")
             .replace("sleep 3", "sleep 1")
-        val first = ProcessBuilder("sh", "-c", "test_dir=$directory\n$command").redirectErrorStream(true).start()
-        val second = ProcessBuilder("sh", "-c", "test_dir=$directory\n$command").redirectErrorStream(true).start()
-        for (process in listOf(first, second)) {
+        val setup = """
+            test_dir=$directory
+            id() { echo 2000; }
+            pidof() { if [ -f "§test_dir/live" ]; then echo 42; else return 1; fi; }
+        """.trimIndent().replace('§', '$')
+        fun dispatch() = ProcessBuilder("sh", "-c", "$setup\n$command").redirectErrorStream(true).start()
+        val processes = listOf(dispatch(), dispatch())
+        val outputs = processes.map { process ->
             assertTrue(process.waitFor(15, TimeUnit.SECONDS))
             val output = process.inputStream.bufferedReader().use { it.readText() }
             assertEquals(output, 0, process.exitValue())
+            ShizukuHealPlan.parseStartOutcome(output)
         }
+        assertEquals(1, outputs.count { it == ShizukuStartOutcome.Started(ShizukuServerIdentity.Present(42, 172)) })
+        assertEquals(1, outputs.count { it == ShizukuStartOutcome.IdentityAborted })
         assertEquals(listOf("start"), File(fixture, "starts").readLines())
     }
 
@@ -47,6 +60,8 @@ class ShizukuCoordinatorTest {
         val incident = ShizukuIncident(now).copy(nextRestartAtMs = deadline)
         assertFalse(incident.restartDue(expected - 1))
         assertTrue(incident.restartDue(expected))
+        assertEquals(expected, incident.nextDeadline(expected - 1))
+        assertEquals(null, incident.nextDeadline(expected))
         assertEquals(RecoveryStage.PENDING, incident.readiness)
     }
 
@@ -62,7 +77,7 @@ class ShizukuCoordinatorTest {
     }
 
     @Test fun shellSerializesInventoryAndWriteAndPersistsStartBeforeDispatch() {
-        val command = ShizukuHealPlan.buildHealCommand("ai.closepaw.mcpcredential")
+        val command = ShizukuHealPlan.buildHealCommand("ai.closepaw.mcpcredential", "a".repeat(32))
         val lock = command.indexOf("flock -n 8")
         val inventory = command.indexOf(ShizukuInventory.PROBE_COMMAND)
         val record = command.indexOf("mv -f")

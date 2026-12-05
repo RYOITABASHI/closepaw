@@ -92,6 +92,23 @@ class McpTypedOpsTest {
     }
 
     @Test
+    fun coordinatorOperationsRequireAuthenticatedLoopback() {
+        val calls = mutableListOf<String>()
+        val handler = handler(mutableListOf(), typedOps = { name, _ ->
+            calls += name
+            JsonObject(emptyMap())
+        })
+        val headers = session(handler) + ("x-forwarded-for" to "127.0.0.1")
+        for (tool in listOf("coordinator_apply", "device_operation")) {
+            val call = request("tools/call", headers, ""","params":{"name":"$tool"}""")
+            assertEquals(403, handler.handle(call).status)
+            assertEquals(401, handler.handle(call.copy(headers = emptyMap(), loopbackPeer = true)).status)
+            assertEquals(200, handler.handle(call.copy(loopbackPeer = true)).status)
+        }
+        assertEquals(listOf("coordinator_apply", "device_operation"), calls)
+    }
+
+    @Test
     fun reportsUnavailableAdbAsAToolError() {
         val handler = handler(mutableListOf(), selfUpdate = object : McpSelfUpdate {
             override fun start(connectPort: Int?) = buildJsonObject { put("error", "adb_channel_unavailable") }

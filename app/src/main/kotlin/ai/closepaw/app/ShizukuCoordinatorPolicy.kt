@@ -26,8 +26,9 @@ internal sealed interface ShizukuInventory {
               case "§ticks" in ''|*[!0-9]*) echo UNKNOWN; exit 0;; esac
               [ "§name" = shizuku_server ] || { echo UNKNOWN; exit 0; }
               case "§stat" in 'Z '*|'X '*) echo UNKNOWN; exit 0;; esac
-              rows="§rows
-            §pid §ticks"
+              if [ -z "§rows" ]; then rows="§pid §ticks"
+              else rows="§rows
+            §pid §ticks"; fi
             done
             [ -n "§rows" ] && printf '%s\n' "§rows" || echo UNKNOWN
         """.trimIndent().replace('§', '$')
@@ -56,6 +57,7 @@ internal data class ShizukuIncident(
     val recreation: RecoveryStage = RecoveryStage.PENDING,
     val readiness: RecoveryStage = RecoveryStage.PENDING,
     val observedIdentity: String? = null,
+    val duplicateIdentities: String? = null,
     val nextStartAtMs: Long = 0,
     val nextRebindAtMs: Long = 0,
     val nextRestartAtMs: Long = 0,

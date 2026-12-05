@@ -20,12 +20,12 @@ internal class ShizukuIncidentStore(private val prefs: SharedPreferences) {
 
     private fun encode(incident: ShizukuIncident): String = with(incident) {
         listOf(openedAtMs, spawn, rebind, recreation, readiness, observedIdentity.orEmpty(),
-            nextStartAtMs, nextRebindAtMs, nextRestartAtMs).joinToString("|")
+            nextStartAtMs, nextRebindAtMs, nextRestartAtMs, duplicateIdentities.orEmpty()).joinToString("|")
     }
 
     private fun decode(value: String?): ShizukuIncident? {
         val parts = value?.split('|') ?: return null
-        check(parts.size == 9) { "Invalid Shizuku incident record" }
+        check(parts.size in 9..10) { "Invalid Shizuku incident record" }
         return ShizukuIncident(
             openedAtMs = parts[0].toLong(),
             spawn = RecoveryStage.valueOf(parts[1]),
@@ -36,6 +36,7 @@ internal class ShizukuIncidentStore(private val prefs: SharedPreferences) {
             nextStartAtMs = parts[6].toLong(),
             nextRebindAtMs = parts[7].toLong(),
             nextRestartAtMs = parts[8].toLong(),
+            duplicateIdentities = parts.getOrNull(9)?.ifEmpty { null },
         )
     }
 

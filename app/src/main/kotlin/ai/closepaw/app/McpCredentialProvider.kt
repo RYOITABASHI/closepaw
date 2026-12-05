@@ -71,11 +71,7 @@ class McpCredentialProvider : ContentProvider() {
         if (method == HealWatchdogPlan.START_METHOD || method == HealWatchdogPlan.RESTART_METHOD) {
             val identity = Binder.clearCallingIdentity()
             val decision = try {
-                if (arg == HealWatchdogPlan.REQUIRE_ACTIVE) {
-                    McpMaintenance.active?.authorizeCoordinatorWrite(method) ?: "maintenance_inactive"
-                } else {
-                    "coordinator_required"
-                }
+                McpMaintenance.active?.authorizeCoordinatorWrite(method, arg) ?: "maintenance_inactive"
             } finally {
                 Binder.restoreCallingIdentity(identity)
             }

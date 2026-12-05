@@ -159,7 +159,9 @@ class McpHttpServer(
 
     private fun respond(client: Socket, request: McpHttpRequest) {
         client.use {
-            withRequestErrors(it) { write(it, handler.handle(request)) }
+            withRequestErrors(it) {
+                write(it, handler.handle(request.copy(loopbackPeer = it.inetAddress.isLoopbackAddress)))
+            }
         }
     }
 

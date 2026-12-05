@@ -216,7 +216,7 @@ internal enum class ShizukuHealPlan {
          * one, and reports what happened. Success is judged by a live server pid (and later the
          * binder), never by an exit code. A live server is never killed.
          */
-        fun buildHealCommand(authority: String): String = """
+        fun buildHealCommand(authority: String, permitToken: String): String = """
             {
               $ACQUIRE_START_LOCK
               [ "§lk" = 1 ] || { echo $HEAL_ABORT_MARKER; exit 0; }
@@ -252,7 +252,12 @@ internal enum class ShizukuHealPlan {
                 printf '%s\n' "$HEAL_ABORT_MARKER" "§current"
                 exit 0
               fi
-              ${HealWatchdogPlan.startAuthorization(authority, requireActive = true)} ||
+              for artifact in "$START_STATUS_FILE" "$START_EVIDENCE_FILE"; do
+                if [ -f "§artifact" ]; then
+                  cp -p "§artifact" "§artifact.previous" || { echo $HEAL_ABORT_MARKER; exit 0; }
+                fi
+              done
+              ${HealWatchdogPlan.authorization(authority, HealWatchdogPlan.START_METHOD, permitToken)} ||
                 { rm -f "$START_RECORD"; echo $START_DENIED_MARKER; exit 0; }
               attempt="§boot:§now"
               $EXTRACTED_START_COMMAND
@@ -461,8 +466,9 @@ internal object SelfRestartPlan {
         component: String,
         aliases: List<String> = emptyList(),
         authority: String? = null,
+        permitToken: String? = null,
     ): String {
-        val script = restartScript(packageName, component, aliases, authority)
+        val script = restartScript(packageName, component, aliases, authority, permitToken)
         // ClosePaw's channel closes the stream as soon as the exit marker arrives, and adbd then
         // hangs up the session. A plain `setsid … &` child can be hit before it has left the
         // session (D1, 2026-11-26). Double fork + nohup (SIGHUP ignored) + a short wait before
@@ -476,6 +482,7 @@ internal object SelfRestartPlan {
         component: String,
         aliases: List<String> = emptyList(),
         authority: String? = null,
+        permitToken: String? = null,
     ): String {
         val componentPattern = Regex("[A-Za-z0-9_.]+/[A-Za-z0-9_.\$]+")
         require(packageName.matches(Regex("[A-Za-z0-9_.]+")))
@@ -484,7 +491,7 @@ internal object SelfRestartPlan {
         val key = "enabled_accessibility_services"
         // The pre-stop sleep lets the dispatch reply reach ClosePaw first; starts are latched meanwhile.
         val authorization = authority?.let {
-            "${HealWatchdogPlan.authorization(it, HealWatchdogPlan.RESTART_METHOD, requireActive = true)} || exit 1; "
+            "${HealWatchdogPlan.authorization(it, HealWatchdogPlan.RESTART_METHOD, requireNotNull(permitToken))} || exit 1; "
         }.orEmpty()
         return "sleep 2; ${authorization}am force-stop $packageName; sleep 1; " +
             "c=${shellQuote(component)}; " +
@@ -561,24 +568,14 @@ internal object HealWatchdogPlan {
     const val DEGRADED_RECORD_INTERVAL_MS = 10 * 60_000L
     const val START_METHOD = "authorizeShizukuStart"
     const val RESTART_METHOD = "authorizeShizukuRecreation"
-    const val REQUIRE_ACTIVE = "maintenance"
-
-    fun startDecision(stopped: Boolean?, requireActive: Boolean): String = when {
-        stopped == true -> "stopped"
-        stopped == null && requireActive -> "maintenance_inactive"
-        else -> ExternalSelfRestartPlan.GO
-    }
-
-    fun startAuthorization(authority: String, requireActive: Boolean): String =
-        authorization(authority, START_METHOD, requireActive)
-
-    fun authorization(authority: String, method: String, requireActive: Boolean): String {
+    fun authorization(authority: String, method: String, permitToken: String): String {
         require(method == START_METHOD || method == RESTART_METHOD)
         require(authority.matches(Regex("[A-Za-z0-9_.]+")))
-        val arg = if (requireActive) " --arg $REQUIRE_ACTIVE" else ""
-        return "reply=\$(timeout 5 content call --uri content://$authority --method $method$arg 2>/dev/null) && " +
+        require(permitToken.matches(Regex("[0-9a-f]{32}")))
+        return "reply=\$(timeout 5 content call --uri content://$authority --method $method --arg $permitToken 2>/dev/null) && " +
             "[ \"\$reply\" = 'Result: Bundle[{$DECISION_KEY=${ExternalSelfRestartPlan.GO}}]' ]"
     }
+
     const val PID_FILE = "/data/local/tmp/closepaw-heal-watchdog.pid"
     const val LOG_FILE = "/data/local/tmp/closepaw-heal-watchdog.log"
     /** Held (flock on fd 9) for the watchdog's whole life; a second instance exits at once. */
@@ -714,7 +711,11 @@ internal object HealWatchdogPlan {
         };
         p=§(cat $PID_FILE 2>/dev/null);
         if matches $NAME; then echo "$RUNNING_MARKER §p"; exit 0; fi;
-        if matches $LEGACY_NAME || matches $FORMER_WRITER_NAME; then kill -TERM "§p" || exit 1; fi;
+        if matches $LEGACY_NAME || matches $FORMER_WRITER_NAME; then
+          kill -TERM "§p" || exit 1
+          # A sleeping child of the former watchdog can still hold fd 9 after TERM.
+          timeout 21 sh -c 'flock 9' 9>>$INSTANCE_LOCK_FILE || exit 1
+        fi;
         ( nohup setsid sh -c ${SelfRestartPlan.shellQuote(script)} $NAME </dev/null >/dev/null 2>&1 & );
         for i in 1 2 3; do
           sleep 1; p=§(cat $PID_FILE 2>/dev/null);
@@ -786,10 +787,9 @@ internal data class WitnessTransition(
  * Death-evidence witness (bundle W-2, 2026-12-01): the pure half of the app-side
  * last-seen record. The maintenance pass probes the Shizuku server, the layer-2
  * watchdog, adbd and system_server over the surfaces it already uses, folds the
- * observation into the durable record via [merge], and logs every transition, so the
- * next unexplained death leaves a timeline: if the adbd pid changed across the death
- * window, adbd restarted inside it; if it did not, adbd is cleared. Observation only —
- * nothing here feeds a heal decision.
+ * observation into the durable record via [merge], and logs process-generation and
+ * cgroup transitions. Scheduler state is recorded on each heartbeat. The legacy
+ * adbd PID field remains in the record for older witness readers.
  */
 internal object IdentityWitnessPlan {
     const val FIELD_SERVER = "server"

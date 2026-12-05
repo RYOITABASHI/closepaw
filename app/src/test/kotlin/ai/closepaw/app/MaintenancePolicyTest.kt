@@ -188,7 +188,7 @@ class MaintenancePolicyTest {
     }
 
     @Test fun shizukuHealCommandRevalidatesIdentityOnDevice() {
-        val command = ShizukuHealPlan.buildHealCommand("ai.closepaw.mcpcredential")
+        val command = ShizukuHealPlan.buildHealCommand("ai.closepaw.mcpcredential", "a".repeat(32))
         assertEquals(true, command.contains(ShizukuInventory.PROBE_COMMAND))
         assertEquals(true, command.contains("if [ \"\$current\" != ABSENT ]; then"))
         // Identity is re-checked before anything is started.
@@ -204,7 +204,7 @@ class MaintenancePolicyTest {
     }
 
     @Test fun healStartsOnlyUnderTheSharedStartLockAndRechecksInside() {
-        val command = ShizukuHealPlan.buildHealCommand("ai.closepaw.mcpcredential")
+        val command = ShizukuHealPlan.buildHealCommand("ai.closepaw.mcpcredential", "a".repeat(32))
         assertEquals(true, command.contains(ShizukuHealPlan.ACQUIRE_START_LOCK))
         assertEquals(true, command.endsWith("} 8>>${ShizukuHealPlan.START_LOCK_FILE}"))
         // The identity re-check happens after the lock is taken.
@@ -213,7 +213,7 @@ class MaintenancePolicyTest {
     }
 
     @Test fun extractedRouteStartsADetachedServerFromTheExtractedLibraries() {
-        val command = ShizukuHealPlan.buildHealCommand("ai.closepaw.mcpcredential")
+        val command = ShizukuHealPlan.buildHealCommand("ai.closepaw.mcpcredential", "a".repeat(32))
         assertEquals(true, command.contains("CLASSPATH=\"\$cp/base.apk\" /system/bin/app_process"))
         assertEquals(true, command.contains("-Djava.class.path=\"\$cp/base.apk\""))
         assertEquals(true, command.contains("-Dshizuku.library.path=\"\$lib\""))
@@ -247,7 +247,7 @@ class MaintenancePolicyTest {
         assertEquals(true, signature.containsMatchIn("java.lang.UnsatisfiedLinkError: couldn't find libshizuku.so"))
         assertEquals(false, signature.containsMatchIn("java.lang.UnsatisfiedLinkError: dlopen failed: libfoo.so not found"))
         assertEquals(false, signature.containsMatchIn("moe.shizuku.privileged.api crashed: NullPointerException"))
-        val command = ShizukuHealPlan.buildHealCommand("ai.closepaw.mcpcredential")
+        val command = ShizukuHealPlan.buildHealCommand("ai.closepaw.mcpcredential", "a".repeat(32))
         assertEquals(true, command.contains("grep -qE '${ShizukuHealPlan.TERMINAL_LINK_SIGNATURE}'"))
     }
 
@@ -323,14 +323,6 @@ class MaintenancePolicyTest {
         assertThrows(IllegalArgumentException::class.java) {
             SelfRestartPlan.buildCommand("ai.closepaw", "ai.closepaw/x'; reboot")
         }
-    }
-
-    @Test fun stopAllBlocksBothHealthPlanAndShellAuthorization() {
-        assertEquals(ShizukuHealPlan.NO_OP, ShizukuHealPlan.decide(false, false, true, 0, null, stopped = true))
-        assertEquals("stopped", HealWatchdogPlan.startDecision(true, requireActive = false))
-        assertEquals("go", HealWatchdogPlan.startDecision(null, requireActive = false))
-        assertEquals("maintenance_inactive", HealWatchdogPlan.startDecision(null, requireActive = true))
-        assertEquals("go", HealWatchdogPlan.startDecision(false, requireActive = true))
     }
 
     @Test fun watchdogProbeReportsResidency() {
@@ -441,13 +433,13 @@ class MaintenancePolicyTest {
 
     @Test fun shellStartRequiresFreshPositiveAuthorizationInsideTheStartLock() {
         val authority = "ai.closepaw.mcpcredential"
-        val command = ShizukuHealPlan.buildHealCommand(authority)
-        val authorization = HealWatchdogPlan.startAuthorization(authority, requireActive = true)
+        val command = ShizukuHealPlan.buildHealCommand(authority, "a".repeat(32))
+        val authorization = HealWatchdogPlan.authorization(authority, HealWatchdogPlan.START_METHOD, "a".repeat(32))
         assertEquals(true, command.indexOf(ShizukuInventory.PROBE_COMMAND) in
             (command.indexOf("flock -n 8") + 1) until command.indexOf(authorization))
         assertEquals(true, command.indexOf(authorization) in 0 until command.indexOf(ShizukuHealPlan.EXTRACTED_START_COMMAND))
         assertEquals(true, authorization.contains("&& [ \"\$reply\" = 'Result: Bundle[{decision=go}]' ]"))
-        assertEquals(true, authorization.contains("--arg maintenance"))
+        assertEquals(true, authorization.contains("--arg ${"a".repeat(32)}"))
     }
 
     @Test fun selfRestartCommandStillWrapsTheSharedRestartScript() {
