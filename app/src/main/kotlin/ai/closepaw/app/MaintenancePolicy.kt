@@ -80,7 +80,7 @@ internal sealed interface ShizukuRouteProbe {
 }
 
 internal sealed interface ShizukuStartOutcome {
-    data class Started(val pid: Int) : ShizukuStartOutcome
+    data class Started(val identity: ShizukuServerIdentity.Present) : ShizukuStartOutcome
     data object IdentityAborted : ShizukuStartOutcome
     data object RouteGone : ShizukuStartOutcome
     /** The new server died with the deflated-library signature. Not retryable until the APK changes. */
@@ -178,20 +178,26 @@ internal enum class ShizukuHealPlan {
         private const val START_RECORD = "/data/local/tmp/closepaw-shizuku-start.pending"
         private const val START_RECORD_GRACE_S = 120
 
-        // The detached wrapper waits for the server and bounds the retained stderr. Close both
-        // lock descriptors in the wrapper before starting any child, including the log reader.
-        val EXTRACTED_START_COMMAND: String = """
-            (
-              umask 077
-              ( CLASSPATH="§cp/base.apk" setsid /system/bin/app_process -Djava.class.path="§cp/base.apk" \
-                  -Dshizuku.library.path="§lib" /system/bin --nice-name=shizuku_server \
-                  rikka.shizuku.server.ShizukuService </dev/null >/dev/null
-                status=§?
-                printf '\nwait_status=%s\n' "§status" >&2
-              ) 2>&1 | tail -c 8192 > "$START_EVIDENCE_FILE.§§"
-              mv -f "$START_EVIDENCE_FILE.§§" "$START_EVIDENCE_FILE"
-            ) </dev/null >/dev/null 2>&1 8>&- 9>&- &
+        const val START_STATUS_FILE = "/data/local/tmp/closepaw-shizuku-launch.status"
+
+        // Retain a bounded stderr prefix live, so simultaneous loss of the child and
+        // supervisor does not require a successful wait to preserve emitted evidence.
+        private val SUPERVISE_START_SCRIPT = """
+            cp=§1; lib=§2; attempt=§3
+            umask 077
+            {
+              CLASSPATH="§cp/base.apk" /system/bin/app_process -Djava.class.path="§cp/base.apk" \
+                -Dshizuku.library.path="§lib" /system/bin --nice-name=shizuku_server \
+                rikka.shizuku.server.ShizukuService </dev/null >/dev/null &
+              child=§!
+              printf '%s %s\n' "§attempt" "§child" > "$START_STATUS_FILE"
+              wait "§child"
+              printf 'wait_status=%s at=%s\n' "§?" "§(date +%s)" >> "$START_STATUS_FILE"
+            } 2>&1 | { head -c 8192; cat >/dev/null; } > "$START_EVIDENCE_FILE"
         """.trimIndent().replace('§', '$')
+
+        val EXTRACTED_START_COMMAND = "( nohup setsid sh -c ${SelfRestartPlan.shellQuote(SUPERVISE_START_SCRIPT)} " +
+            "closepaw-shizuku-launch \"\$cp\" \"\$lib\" \"\$attempt\" </dev/null >/dev/null 2>&1 8>&- 9>&- & )"
 
         /**
          * Shared by ClosePaw's H-1 and the layer-2 watchdog: whoever holds this flock (fd 8) is the
@@ -248,6 +254,7 @@ internal enum class ShizukuHealPlan {
               fi
               ${HealWatchdogPlan.startAuthorization(authority, requireActive = true)} ||
                 { rm -f "$START_RECORD"; echo $START_DENIED_MARKER; exit 0; }
+              attempt="§boot:§now"
               $EXTRACTED_START_COMMAND
               sleep 3
               current=§(
@@ -262,7 +269,14 @@ internal enum class ShizukuHealPlan {
                   fi;;
                 *'
             '*|UNKNOWN) printf '%s\n' "$HEAL_ABORT_MARKER" "§current";;
-                *) rm -f "$START_RECORD"; echo "$STARTED_MARKER §{current%% *}";;
+                *)
+                  if read -r seen_attempt seen_pid < "$START_STATUS_FILE" &&
+                    [ "§seen_attempt" = "§attempt" ] && [ "§seen_pid" = "§{current%% *}" ]; then
+                    rm -f "$START_RECORD"
+                    echo "$STARTED_MARKER §current"
+                  else
+                    echo $HEAL_ABORT_MARKER
+                  fi;;
               esac
             } 8>>$START_LOCK_FILE
         """.trimIndent().replace('§', '$')
@@ -272,9 +286,9 @@ internal enum class ShizukuHealPlan {
             if (HEAL_ABORT_MARKER in lines) return ShizukuStartOutcome.IdentityAborted
             if (ROUTE_GONE_MARKER in lines) return ShizukuStartOutcome.RouteGone
             lines.firstOrNull { it.startsWith("$STARTED_MARKER ") }?.let { line ->
-                val pid = line.removePrefix("$STARTED_MARKER ").trim().split(Regex("\\s+")).firstOrNull()
-                    ?.toIntOrNull()
-                return if (pid != null && pid > 0) ShizukuStartOutcome.Started(pid) else ShizukuStartOutcome.Unparsed
+                val identity = parseServerIdentity(line.removePrefix("$STARTED_MARKER "))
+                return if (identity is ShizukuServerIdentity.Present) ShizukuStartOutcome.Started(identity)
+                    else ShizukuStartOutcome.Unparsed
             }
             lines.firstOrNull { it == TERMINAL_LINK_MARKER || it.startsWith("$TERMINAL_LINK_MARKER ") }?.let { line ->
                 val key = line.removePrefix(TERMINAL_LINK_MARKER).trim().takeIf { it.startsWith("/data/app/") }
@@ -442,8 +456,13 @@ internal object SelfRestartPlan {
      * session so it completes after this process dies. Other accessibility services are preserved;
      * nothing is launched in the foreground.
      */
-    fun buildCommand(packageName: String, component: String, aliases: List<String> = emptyList()): String {
-        val script = restartScript(packageName, component, aliases)
+    fun buildCommand(
+        packageName: String,
+        component: String,
+        aliases: List<String> = emptyList(),
+        authority: String? = null,
+    ): String {
+        val script = restartScript(packageName, component, aliases, authority)
         // ClosePaw's channel closes the stream as soon as the exit marker arrives, and adbd then
         // hangs up the session. A plain `setsid … &` child can be hit before it has left the
         // session (D1, 2026-11-26). Double fork + nohup (SIGHUP ignored) + a short wait before
@@ -452,15 +471,22 @@ internal object SelfRestartPlan {
             "sleep 1; echo $DISPATCHED_MARKER"
     }
 
-    /** The bare restart sequence (no detaching); also run in-line by the layer-2 watchdog. */
-    fun restartScript(packageName: String, component: String, aliases: List<String> = emptyList()): String {
+    fun restartScript(
+        packageName: String,
+        component: String,
+        aliases: List<String> = emptyList(),
+        authority: String? = null,
+    ): String {
         val componentPattern = Regex("[A-Za-z0-9_.]+/[A-Za-z0-9_.\$]+")
         require(packageName.matches(Regex("[A-Za-z0-9_.]+")))
         require(component.matches(componentPattern) && aliases.all { it.matches(componentPattern) })
         val removals = (listOf(component) + aliases).joinToString(" ") { "-e ${shellQuote(it)}" }
         val key = "enabled_accessibility_services"
         // The pre-stop sleep lets the dispatch reply reach ClosePaw first; starts are latched meanwhile.
-        return "sleep 2; am force-stop $packageName; sleep 1; " +
+        val authorization = authority?.let {
+            "${HealWatchdogPlan.authorization(it, HealWatchdogPlan.RESTART_METHOD, requireActive = true)} || exit 1; "
+        }.orEmpty()
+        return "sleep 2; ${authorization}am force-stop $packageName; sleep 1; " +
             "c=${shellQuote(component)}; " +
             "cur=\$(settings get secure $key); [ \"\$cur\" = null ] && cur=; " +
             "rest=\$(printf '%s\\n' \"\$cur\" | tr ':' '\\n' | grep -vx -F $removals -e '' | tr '\\n' ':'); " +
@@ -524,10 +550,8 @@ internal sealed interface WatchdogResidency {
 internal enum class WatchdogEnsureAction { NONE, DEPLOY, DEGRADED_ABSENT, DEGRADED_UNCONFIRMED }
 
 /**
- * Heal layer 2 watchdog: a shell-uid loop, detached like H-3, that restarts a vanished Shizuku
- * server from the extracted libraries and then asks ClosePaw (shell-only `content call`) whether
- * to run the restart sequence itself, so recovery completes without ClosePaw's adb channel.
- * A live server is never killed. One instance at a time (pid file + cmdline check).
+ * Shell-uid observer that submits absence and periodic ticks through the trusted provider.
+ * One instance runs at a time under the watchdog residency lock.
  */
 internal object HealWatchdogPlan {
     const val NAME = "closepaw-heal-watchdog-v3"
@@ -536,6 +560,7 @@ internal object HealWatchdogPlan {
     /** A persisting degraded residency state is re-recorded at most this often. */
     const val DEGRADED_RECORD_INTERVAL_MS = 10 * 60_000L
     const val START_METHOD = "authorizeShizukuStart"
+    const val RESTART_METHOD = "authorizeShizukuRecreation"
     const val REQUIRE_ACTIVE = "maintenance"
 
     fun startDecision(stopped: Boolean?, requireActive: Boolean): String = when {
@@ -544,10 +569,14 @@ internal object HealWatchdogPlan {
         else -> ExternalSelfRestartPlan.GO
     }
 
-    fun startAuthorization(authority: String, requireActive: Boolean): String {
+    fun startAuthorization(authority: String, requireActive: Boolean): String =
+        authorization(authority, START_METHOD, requireActive)
+
+    fun authorization(authority: String, method: String, requireActive: Boolean): String {
+        require(method == START_METHOD || method == RESTART_METHOD)
         require(authority.matches(Regex("[A-Za-z0-9_.]+")))
         val arg = if (requireActive) " --arg $REQUIRE_ACTIVE" else ""
-        return "reply=\$(timeout 5 content call --uri content://$authority --method $START_METHOD$arg 2>/dev/null) && " +
+        return "reply=\$(timeout 5 content call --uri content://$authority --method $method$arg 2>/dev/null) && " +
             "[ \"\$reply\" = 'Result: Bundle[{$DECISION_KEY=${ExternalSelfRestartPlan.GO}}]' ]"
     }
     const val PID_FILE = "/data/local/tmp/closepaw-heal-watchdog.pid"

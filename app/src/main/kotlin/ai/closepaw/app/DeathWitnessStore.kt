@@ -14,6 +14,25 @@ import java.io.FileOutputStream
 internal class DeathWitnessStore(context: Context) {
     private val dir = File(context.filesDir, DIR_NAME).apply { mkdirs() }
     private val eventsFile = File(dir, EVENTS_NAME)
+    private val logcatSpoolFile = File(dir, "logcat-spool.txt")
+
+    @Synchronized
+    fun readLogcatSpool(): List<String> = try {
+        logcatSpoolFile.takeIf { it.isFile }?.readLines() ?: emptyList()
+    } catch (e: Exception) {
+        Log.w(TAG, "Death witness logcat spool read failed: ${e.javaClass.simpleName}")
+        emptyList()
+    }
+
+    @Synchronized
+    fun appendLogcatSpool(output: String, nowMs: Long): List<String> {
+        val previous = readLogcatSpool()
+        val merged = DeathWitnessPlan.mergeLogcatSpool(previous, output.lines(), nowMs)
+        if (merged != previous) {
+            writeAtomically(logcatSpoolFile, merged.joinToString("\n"))
+        }
+        return merged
+    }
 
     /** Appends one batch of ring events, fsyncs, then trims to the ring bound. */
     @Synchronized

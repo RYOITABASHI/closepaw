@@ -128,7 +128,7 @@ internal class CoordinatorJournal(file: File) {
      * passed under the shell lock. No write may proceed if persistence or generation CAS fails.
      */
     @Synchronized
-    fun beginWrite(id: String): Boolean {
+    fun beginWrite(id: String, persistDispatch: () -> Unit = {}): Boolean {
         if (records.values.any { it.state == CoordinatorOperationState.EXECUTING }) return false
         val next = nextAccepted() ?: return false
         if (next.id != id) return false
@@ -136,7 +136,15 @@ internal class CoordinatorJournal(file: File) {
             refuse(next, CoordinatorRefusal.STALE_GENERATION)
             return false
         }
+        persistDispatch()
         update(next.copy(state = CoordinatorOperationState.EXECUTING))
+        return true
+    }
+
+    @Synchronized
+    fun withinGeneration(expected: Long, block: () -> Unit): Boolean {
+        if (expected != currentGeneration || writeFailed) return false
+        block()
         return true
     }
 

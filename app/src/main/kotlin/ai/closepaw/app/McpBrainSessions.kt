@@ -438,7 +438,8 @@ internal class AgentServiceBrainSessions(
                     ) {
                         throw McpTypedOpError("start_failed", "External session lost its owning service or attachment")
                     }
-                    ready.vdFailure()?.let {
+                    val display = ready.session.getServices().platform as? VirtualDisplayPlatform
+                    if (display != null && !display.canAdmitStartedDisplay()) {
                         throw McpTypedOpError("virtual_display_unavailable", "ClosePaw's virtual display became unavailable")
                     }
                 }) {

@@ -214,7 +214,7 @@ class MaintenancePolicyTest {
 
     @Test fun extractedRouteStartsADetachedServerFromTheExtractedLibraries() {
         val command = ShizukuHealPlan.buildHealCommand("ai.closepaw.mcpcredential")
-        assertEquals(true, command.contains("CLASSPATH=\"\$cp/base.apk\" setsid /system/bin/app_process"))
+        assertEquals(true, command.contains("CLASSPATH=\"\$cp/base.apk\" /system/bin/app_process"))
         assertEquals(true, command.contains("-Djava.class.path=\"\$cp/base.apk\""))
         assertEquals(true, command.contains("-Dshizuku.library.path=\"\$lib\""))
         assertEquals(true, command.contains("--nice-name=shizuku_server"))
@@ -225,8 +225,9 @@ class MaintenancePolicyTest {
 
     @Test fun startOutcomesAreParsedFromMarkers() {
         val cp = "/data/app/~~a==/moe.shizuku.privileged.api-b=="
-        assertEquals(ShizukuStartOutcome.Started(4321), ShizukuHealPlan.parseStartOutcome("HEAL_STARTED 4321\n"))
-        assertEquals(ShizukuStartOutcome.Started(4321), ShizukuHealPlan.parseStartOutcome("HEAL_STARTED 4321 4322\n"))
+        assertEquals(ShizukuStartOutcome.Unparsed, ShizukuHealPlan.parseStartOutcome("HEAL_STARTED 4321\n"))
+        assertEquals(ShizukuStartOutcome.Started(ShizukuServerIdentity.Present(4321, 4322)),
+            ShizukuHealPlan.parseStartOutcome("HEAL_STARTED 4321 4322\n"))
         assertEquals(ShizukuStartOutcome.Unparsed, ShizukuHealPlan.parseStartOutcome("HEAL_STARTED x\n"))
         assertEquals(ShizukuStartOutcome.IdentityAborted, ShizukuHealPlan.parseStartOutcome("HEAL_ABORT_IDENTITY\n"))
         assertEquals(ShizukuStartOutcome.RouteGone, ShizukuHealPlan.parseStartOutcome("HEAL_ROUTE_GONE\n"))

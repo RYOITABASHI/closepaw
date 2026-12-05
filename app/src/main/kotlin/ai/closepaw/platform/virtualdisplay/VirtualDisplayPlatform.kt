@@ -15,6 +15,7 @@ import android.view.Surface
 import android.view.SurfaceView
 import android.view.accessibility.AccessibilityWindowInfo
 import ai.closepaw.adb.AdbShellChannel
+import ai.closepaw.app.ShizukuAdmission
 import ai.closepaw.app.ShizukuReadiness
 import ai.closepaw.model.ScreenSnapshot
 import ai.closepaw.model.ScreenSnapshotDebug
@@ -193,6 +194,7 @@ class VirtualDisplayPlatform(
     @Volatile private var startFailure: String? = null
     @Volatile private var lastCaptureFailure: String? = null
     private var binderDeadListener: Shizuku.OnBinderDeadListener? = null
+    @Volatile private var displayAdmission: ShizukuAdmission? = null
 
     /** The VD viewer is open (takeover typing needs the IME on display 0). */
     @Volatile private var viewerOpen = false
@@ -387,6 +389,7 @@ class VirtualDisplayPlatform(
                     check(!sessionConfig.unattended || ShizukuReadiness.canAdmit(admission)) {
                         "Shizuku generation changed before virtual display reuse"
                     }
+                    displayAdmission = admission
                     return@withLifecycleTransition
                 }
             }
@@ -519,6 +522,7 @@ class VirtualDisplayPlatform(
                         displayBinder?.isBinderAlive != false &&
                         (!sessionConfig.unattended || ShizukuReadiness.canAdmit(admission))
                     ) { "Virtual display lost during startup" }
+                    displayAdmission = admission
                     hasRunDisplay = true
                     startFailure = null
                     startTaskObservation(helperToken)
@@ -924,6 +928,9 @@ class VirtualDisplayPlatform(
      * launched on [deferralScope] needs a Running lease or Running state and does nothing.
      */
     val isStopped: Boolean get() = arbiter.state == VdState.Stopped
+
+    internal fun canAdmitStartedDisplay(): Boolean =
+        arbiter.state is VdState.Running && ShizukuReadiness.canAdmit(displayAdmission)
 
     internal fun vdFailure(): String? {
         val state = arbiter.state

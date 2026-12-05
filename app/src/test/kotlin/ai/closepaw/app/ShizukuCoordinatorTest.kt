@@ -25,7 +25,8 @@ class ShizukuCoordinatorTest {
             .replace(ShizukuHealPlan.RESOLVE_INSTALL_FRAGMENT, "lib=fixture")
             .replace(HealWatchdogPlan.startAuthorization("ai.closepaw.mcpcredential", requireActive = true), "true")
             .replace(ShizukuHealPlan.EXTRACTED_START_COMMAND.replace("/data/local/tmp", "\$test_dir"),
-                "echo start >> \"\$test_dir/starts\"; touch \"\$test_dir/live\"")
+                "echo start >> \"\$test_dir/starts\"; touch \"\$test_dir/live\"; " +
+                    "echo \"\$attempt 42\" > \"\$test_dir/closepaw-shizuku-launch.status\"")
             .replace("sleep 3", "sleep 1")
         val first = ProcessBuilder("sh", "-c", "test_dir=$directory\n$command").redirectErrorStream(true).start()
         val second = ProcessBuilder("sh", "-c", "test_dir=$directory\n$command").redirectErrorStream(true).start()

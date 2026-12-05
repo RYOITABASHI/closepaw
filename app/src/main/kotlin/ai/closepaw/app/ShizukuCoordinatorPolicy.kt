@@ -10,6 +10,7 @@ internal sealed interface ShizukuInventory {
         // Buffer the full result. A disappearing or unreadable candidate makes the entire
         // inventory unavailable rather than allowing a partial list to authorize a write.
         val PROBE_COMMAND = """
+            case "§(id -u)" in 0|2000) ;; *) echo UNKNOWN; exit 0;; esac
             pids=§(pidof shizuku_server 2>/dev/null)
             case "§?:§pids" in
               1:) echo ABSENT; exit 0;;
