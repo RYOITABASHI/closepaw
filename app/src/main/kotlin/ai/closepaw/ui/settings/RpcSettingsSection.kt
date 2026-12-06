@@ -41,8 +41,7 @@ import kotlinx.coroutines.withContext
  * "RPC" settings section: owner activation for the device-originated RPC channel
  * (design §5.5). Enrollment is one-shot — [RpcEnrollment.enroll] refuses once an
  * identity exists — so once [RpcSettingsStore.enrolledIdentity] is present this
- * section shows the enrolled identity and the enable switch only; there is no
- * re-enroll or reset path here.
+ * section keeps the identity fixed while allowing the endpoint to be replaced.
  *
  * Token hygiene: the registration token lives only in plain [remember] state
  * (never rememberSaveable, never persisted, never logged), is snapshotted into
@@ -78,13 +77,14 @@ private fun RpcChannelCard() {
         enabled = on
         savedEndpoint = endpoint
         identity = enrolled
-        if (enrolled == null && endpoint != null) {
+        if (endpoint != null) {
             channelUrl = endpoint.channelUrl
             caText = endpoint.caCertificateDerBase64
         }
     }
 
     val enrolledMessage = stringResource(R.string.rpc_enroll_success)
+    val endpointUpdatedMessage = stringResource(R.string.rpc_endpoint_updated)
 
     fun reload() {
         scope.launch {
@@ -95,6 +95,41 @@ private fun RpcChannelCard() {
             enabled = on
             savedEndpoint = endpoint
             identity = enrolled
+            if (endpoint != null) {
+                channelUrl = endpoint.channelUrl
+                caText = endpoint.caCertificateDerBase64
+            }
+        }
+    }
+
+    fun updateEndpoint() {
+        if (busy) return
+        busy = true
+        errorRes = 0
+        noticeRes = 0
+        val urlSnapshot = channelUrl
+        val caSnapshot = caText
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    val endpoint = RpcEndpoint(urlSnapshot.trim(), normalizeCaCertificateInput(caSnapshot))
+                    RpcSettingsStore(context).setEndpoint(endpoint)
+                    McpServerController.sync(context)
+                    0
+                } catch (e: IllegalArgumentException) {
+                    R.string.rpc_endpoint_invalid
+                } catch (e: Exception) {
+                    R.string.rpc_endpoint_update_failed
+                }
+            }
+            reload()
+            busy = false
+            if (result == 0) {
+                noticeRes = R.string.rpc_endpoint_updated
+                Toast.makeText(context, endpointUpdatedMessage, Toast.LENGTH_SHORT).show()
+            } else {
+                errorRes = result
+            }
         }
     }
 
@@ -154,8 +189,14 @@ private fun RpcChannelCard() {
 
     val status = when {
         busy -> ToolStatusUi(
-            label = stringResource(R.string.rpc_status_enrolling_label),
-            subtitle = stringResource(R.string.rpc_status_enrolling),
+            label = stringResource(
+                if (identity == null) R.string.rpc_status_enrolling_label
+                else R.string.rpc_status_updating_label,
+            ),
+            subtitle = stringResource(
+                if (identity == null) R.string.rpc_status_enrolling
+                else R.string.rpc_status_updating,
+            ),
             tone = ToolStatusTone.Neutral,
             showSpinner = true,
         )
@@ -196,8 +237,14 @@ private fun RpcChannelCard() {
             RpcIdentityDetails(
                 identity = enrolledIdentity,
                 endpoint = savedEndpoint,
+                channelUrl = channelUrl,
+                onChannelUrlChange = { channelUrl = it },
+                caText = caText,
+                onCaTextChange = { caText = it },
+                busy = busy,
                 noticeRes = noticeRes,
                 errorRes = errorRes,
+                onUpdateEndpoint = { updateEndpoint() },
             )
         }
     }
@@ -299,10 +346,20 @@ private fun RpcEnrollForm(
 private fun RpcIdentityDetails(
     identity: RpcIdentity,
     endpoint: RpcEndpoint?,
+    channelUrl: String,
+    onChannelUrlChange: (String) -> Unit,
+    caText: String,
+    onCaTextChange: (String) -> Unit,
+    busy: Boolean,
     @StringRes noticeRes: Int,
     @StringRes errorRes: Int,
+    onUpdateEndpoint: () -> Unit,
 ) {
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = MaterialTheme.colorScheme.primary,
+        unfocusedBorderColor = MaterialTheme.colorScheme.outline,
+    )
     val expires = remember(identity.notAfterEpochMs) {
         SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(identity.notAfterEpochMs))
     }
@@ -342,6 +399,36 @@ private fun RpcIdentityDetails(
                 text = stringResource(R.string.rpc_identity_endpoint, endpoint.channelUrl),
                 style = MaterialTheme.typography.bodySmall,
             )
+        }
+        OutlinedTextField(
+            value = channelUrl,
+            onValueChange = onChannelUrlChange,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text(stringResource(R.string.rpc_endpoint_label)) },
+            placeholder = { Text(stringResource(R.string.rpc_endpoint_placeholder)) },
+            singleLine = true,
+            enabled = !busy,
+            shape = MaterialTheme.shapes.small,
+            colors = fieldColors,
+            textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+        )
+        OutlinedTextField(
+            value = caText,
+            onValueChange = onCaTextChange,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text(stringResource(R.string.rpc_ca_label)) },
+            minLines = 3,
+            maxLines = 6,
+            enabled = !busy,
+            shape = MaterialTheme.shapes.small,
+            colors = fieldColors,
+            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+        )
+        Button(
+            onClick = onUpdateEndpoint,
+            enabled = !busy && channelUrl.isNotBlank() && caText.isNotBlank(),
+        ) {
+            Text(stringResource(R.string.rpc_update_endpoint_button))
         }
         Text(
             text = stringResource(R.string.rpc_enrolled_note),

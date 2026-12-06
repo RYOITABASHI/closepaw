@@ -11,6 +11,8 @@
     <string name="rpc_status_not_enrolled">復旧に使う端末発信RPCチャネルを有効にするため、このスマホをVMへ登録します。</string>
     <string name="rpc_status_enrolling_label">登録中…</string>
     <string name="rpc_status_enrolling">VMへ接続し、新しい証明書を検証しています。</string>
+    <string name="rpc_status_updating_label">更新中…</string>
+    <string name="rpc_status_updating">RPCチャネルの接続先を保存しています。</string>
     <string name="rpc_endpoint_label">チャネル接続先</string>
     <string name="rpc_endpoint_placeholder">wss://vm.example.ts.net</string>
     <string name="rpc_ca_label">RPC CA証明書（PEMまたはBase64 DER）</string>
@@ -20,6 +22,9 @@
     <string name="rpc_enroll_success">登録しました。RPCチャネルを有効にしました。</string>
     <string name="rpc_enroll_failed">登録に失敗しました。接続先、CA証明書、トークンを確認して再試行してください。</string>
     <string name="rpc_endpoint_invalid">接続先またはCA証明書が正しくありません。</string>
+    <string name="rpc_endpoint_update_failed">RPCチャネルの接続先を保存できませんでした。もう一度お試しください。</string>
+    <string name="rpc_endpoint_updated">RPCチャネルの接続先を更新しました。</string>
+    <string name="rpc_update_endpoint_button">接続先を保存</string>
     <string name="rpc_token_stale">登録トークンが10分の有効期間を過ぎています。VMで新しいトークンを発行して再試行してください。</string>
     <string name="rpc_already_enrolled">この端末には登録済みのIDがあります。</string>
     <string name="rpc_identity_rig">リグ: %1$s</string>
