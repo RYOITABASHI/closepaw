@@ -443,9 +443,9 @@ internal object SelfRestartPlan {
         return when {
             activeRuns > 0 -> SelfRestartDecision.SKIP_ACTIVE_RUNS
             vdBusy -> SelfRestartDecision.SKIP_VD_BUSY
-            !adbConnected -> SelfRestartDecision.SKIP_ADB
             recent.any { nowWallMs - it < MIN_INTERVAL_MS } -> SelfRestartDecision.SKIP_INTERVAL
             recent.size >= MAX_PER_DAY -> SelfRestartDecision.SKIP_BUDGET
+            !adbConnected -> SelfRestartDecision.SKIP_ADB
             else -> SelfRestartDecision.DISPATCH
         }
     }
