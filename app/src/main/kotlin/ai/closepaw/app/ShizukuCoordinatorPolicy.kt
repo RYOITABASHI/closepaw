@@ -62,7 +62,9 @@ internal data class ShizukuIncident(
     val nextRebindAtMs: Long = 0,
     val nextRestartAtMs: Long = 0,
 ) {
-    fun restartDue(nowMs: Long): Boolean = nowMs >= nextRestartAtMs
+    fun restartDue(nowMs: Long): Boolean =
+        recreation != RecoveryStage.DISPATCHED && recreation != RecoveryStage.VERIFIED &&
+            nowMs >= nextRestartAtMs
 
     fun nextDeadline(nowMs: Long): Long? =
         listOf(nextStartAtMs, nextRebindAtMs, nextRestartAtMs).filter { it > nowMs }.minOrNull()
@@ -79,4 +81,29 @@ internal fun recoveryDeadline(
     val spacingEnd = recent.firstOrNull()?.plus(spacingMs) ?: nowMs
     val budgetEnd = recent.getOrNull(limit - 1)?.plus(windowMs) ?: nowMs
     return maxOf(spacingEnd, budgetEnd, nowMs)
+}
+
+/** Sampled on recovery passes and cleared when a binder or inventory becomes visible. */
+internal class ProbeBlindRebindWindow {
+    private var sinceElapsedMs: Long? = null
+
+    @Synchronized
+    fun observe(
+        nowElapsedMs: Long,
+        binderUnavailable: Boolean,
+        probeSucceeded: Boolean = false,
+        refusal: CoordinatorRefusal? = null,
+    ): Boolean {
+        if (!binderUnavailable || probeSucceeded || refusal != null) {
+            reset()
+            return false
+        }
+        val since = sinceElapsedMs ?: nowElapsedMs.also { sinceElapsedMs = it }
+        return nowElapsedMs - since >= 120_000L
+    }
+
+    @Synchronized
+    fun reset() {
+        sinceElapsedMs = null
+    }
 }

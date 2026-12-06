@@ -83,6 +83,63 @@ class ShizukuCoordinatorTest {
         assertEquals(RecoveryStage.PENDING, incident.readiness)
     }
 
+    @Test fun probeBlindWindowRequiresTwoMinutes() {
+        val window = ProbeBlindRebindWindow()
+        assertFalse(window.observe(10, binderUnavailable = true))
+        assertFalse(window.observe(120_009, binderUnavailable = true))
+        assertTrue(window.observe(120_010, binderUnavailable = true))
+    }
+
+    @Test fun restartReservationBlocksBothRebindPaths() {
+        val window = ProbeBlindRebindWindow()
+        val incident = ShizukuIncident(10, rebind = RecoveryStage.DEFERRED, nextRebindAtMs = 120_010)
+        assertFalse(window.observe(10, binderUnavailable = true))
+        val now = 120_010L
+        assertTrue(window.observe(now, binderUnavailable = true))
+        assertTrue(incident.restartDue(now))
+        val reserved = incident.copy(recreation = RecoveryStage.DISPATCHED)
+        assertFalse(reserved.restartDue(now))
+        assertFalse(reserved.copy(recreation = RecoveryStage.VERIFIED).restartDue(now + SelfRestartPlan.DAY_MS))
+        window.reset()
+        assertFalse(window.observe(now + 30_000, binderUnavailable = true))
+    }
+
+    @Test fun successfulProbeRestartsTheBlindWindow() {
+        val window = ProbeBlindRebindWindow()
+        assertFalse(window.observe(0, binderUnavailable = true))
+        assertFalse(window.observe(60_000, binderUnavailable = true, probeSucceeded = true))
+        assertFalse(window.observe(120_000, binderUnavailable = true))
+    }
+
+    @Test fun binderRecoveryRestartsTheBlindWindow() {
+        val window = ProbeBlindRebindWindow()
+        assertFalse(window.observe(0, binderUnavailable = true))
+        assertFalse(window.observe(60_000, binderUnavailable = false))
+        assertFalse(window.observe(120_000, binderUnavailable = true))
+    }
+
+    @Test fun refusedPassClearsTheBlindWindow() {
+        for (refusal in listOf(CoordinatorRefusal.STOPPED, CoordinatorRefusal.DISABLED, CoordinatorRefusal.BUSY)) {
+            val window = ProbeBlindRebindWindow()
+            assertFalse(window.observe(0, binderUnavailable = true))
+            assertFalse(window.observe(120_000, binderUnavailable = true, refusal = refusal))
+            assertFalse(window.observe(150_000, binderUnavailable = true))
+        }
+    }
+
+    @Test fun exhaustedDailyBudgetDefersEvenWithoutAdb() {
+        val now = 100_000_000L
+        val oldest = now - 7_200_000L
+        val history = listOf(oldest, now - 3_600_000L)
+        assertEquals(SelfRestartDecision.SKIP_BUDGET, SelfRestartPlan.decide(0, false, false, now, history))
+        val deadline = recoveryDeadline(history, now, SelfRestartPlan.MIN_INTERVAL_MS,
+            SelfRestartPlan.MAX_PER_DAY, SelfRestartPlan.DAY_MS)
+        val deferred = ShizukuIncident(now, recreation = RecoveryStage.DEFERRED, nextRestartAtMs = deadline)
+        assertEquals(oldest + SelfRestartPlan.DAY_MS, deferred.nextDeadline(now))
+        assertFalse(deferred.restartDue(now))
+        assertTrue(deferred.restartDue(deadline))
+    }
+
     @Test fun unresolvedLiveOrUnavailableInventoryCannotLaunch() {
         val live = ShizukuInventory.parse("42 172")
         assertTrue(live is ShizukuInventory.One)

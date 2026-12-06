@@ -67,6 +67,7 @@ internal class McpMaintenance(
     private val startPermit = AtomicReference<WritePermit?>(null)
     private val restartPermit = AtomicReference<WritePermit?>(null)
     private var recoveryDeadlineJob: Job? = null
+    private val probeBlindRebind = ProbeBlindRebindWindow()
     private val incidentStore by lazy { ShizukuIncidentStore(healPrefs) }
     internal val coordinatorJournal by lazy {
         CoordinatorJournal.forProcess(File(app.filesDir, "shizuku-coordinator-operations"))
@@ -102,6 +103,7 @@ internal class McpMaintenance(
     @Volatile private var watchdogResidency: WatchdogResidency = WatchdogResidency.Unknown
     private val healAuthority = "${app.packageName}.mcpcredential"
     private val shizukuBinderReceivedListener = Shizuku.OnBinderReceivedListener {
+        probeBlindRebind.reset()
         scope.launch {
             if (!ShizukuReadiness.observeBinder(::advanceCoordinatorGeneration)) return@launch
             recordHeal("shizuku_binder_reacquired")
@@ -990,7 +992,17 @@ internal class McpMaintenance(
         else -> null
     }
 
-    private suspend fun probeInventory(): ShizukuInventory {
+    private fun binderUnavailable(): Boolean =
+        ShizukuReadiness.assess().binderState == ShizukuBinderState.UNAVAILABLE
+
+    private suspend fun probeInventory(): ShizukuInventory =
+        readInventory().also {
+            if (it != ShizukuInventory.Unavailable) {
+                probeBlindRebind.observe(SystemClock.elapsedRealtime(), binderUnavailable(), probeSucceeded = true)
+            }
+        }
+
+    private suspend fun readInventory(): ShizukuInventory {
         val surface = preferredShellSurface() ?: return ShizukuInventory.Unavailable
         val inventory = execOnSurface(surface, ShizukuInventory.PROBE_COMMAND, IDENTITY_TIMEOUT_MS)
             ?.let { ShizukuInventory.parse(it) } ?: ShizukuInventory.Unavailable
@@ -1043,11 +1055,15 @@ internal class McpMaintenance(
 
     private suspend fun reconcileShizuku(operation: CoordinatorOperation? = null) {
         val refusal = writeRefusal()
+        if (operation == null && (refusal != null || !binderUnavailable())) probeBlindRebind.reset()
         if (refusal != null) return refuse(operation, refusal)
         if (!ShizukuHealGate.tryClaimHeal()) return refuse(operation, CoordinatorRefusal.BUSY)
         try {
             when (val inventory = probeInventory()) {
-                ShizukuInventory.Unavailable -> refuse(operation, CoordinatorRefusal.UNAVAILABLE)
+                ShizukuInventory.Unavailable -> {
+                    refuse(operation, CoordinatorRefusal.UNAVAILABLE)
+                    if (operation == null) reconcileProbeBlindRebind()
+                }
                 is ShizukuInventory.Multiple -> {
                     recordDuplicate(inventory)
                     refuse(operation, CoordinatorRefusal.DUPLICATE)
@@ -1082,10 +1098,18 @@ internal class McpMaintenance(
         recordHeal("shizuku_duplicate", identities)
     }
 
+    private suspend fun reconcileProbeBlindRebind() {
+        if (!probeBlindRebind.observe(SystemClock.elapsedRealtime(), binderUnavailable(), refusal = writeRefusal())) return
+        if (incidentStore.open()?.restartDue(System.currentTimeMillis()) == false) return
+        captureBeforeShizukuWrite()
+        trySelfRestart(probeBlind = true)
+    }
+
     private suspend fun reconcileLiveServer(identity: ShizukuServerIdentity.Present) {
         val evidence = "${identity.pid}:${identity.startTicks}"
         val now = System.currentTimeMillis()
         val incident = incidentStore.open()
+        if (incident?.restartDue(now) == false) return
         if (incident?.observedIdentity != evidence || incident.rebind == RecoveryStage.PENDING) {
             updateIncident {
                 it.copy(observedIdentity = evidence, rebind = RecoveryStage.DEFERRED,
@@ -1094,7 +1118,7 @@ internal class McpMaintenance(
             recordHeal("shizuku_alive_but_unreachable", "server_pid=${identity.pid}")
             return
         }
-        if (now < incident.nextRebindAtMs || !incident.restartDue(now)) return
+        if (now < incident.nextRebindAtMs) return
         updateIncident { it.copy(rebind = RecoveryStage.UNRESOLVED, nextRebindAtMs = 0) }
         captureBeforeShizukuWrite()
         trySelfRestart()
@@ -1222,13 +1246,16 @@ internal class McpMaintenance(
     }
 
     /** H-3: the detached force-stop + accessibility rebind sequence, under strict gates. */
-    private suspend fun trySelfRestart() {
+    private suspend fun trySelfRestart(probeBlind: Boolean = false) {
         // The coordinator owns both automatic and watchdog-requested restart decisions.
         val claimed = synchronized(this) {
             if (writeRefusal() != null ||
                 ShizukuReadiness.assess().binderState == ShizukuBinderState.ATTACHED
             ) return@synchronized false
             val now = System.currentTimeMillis()
+            if (incidentStore.open()?.restartDue(now) == false ||
+                (probeBlind && !probeBlindRebind.observe(SystemClock.elapsedRealtime(), binderUnavailable()))
+            ) return@synchronized false
             val history = SelfRestartPlan.parseHistory(healPrefs.getString(PREF_SELF_RESTART_HISTORY, null))
             val decision = SelfRestartPlan.decide(
                 activeRuns = activeRuns(),
@@ -1241,7 +1268,8 @@ internal class McpMaintenance(
                 if (decision == SelfRestartDecision.SKIP_INTERVAL || decision == SelfRestartDecision.SKIP_BUDGET) {
                     val deadline = recoveryDeadline(history, now, SelfRestartPlan.MIN_INTERVAL_MS,
                         SelfRestartPlan.MAX_PER_DAY, SelfRestartPlan.DAY_MS)
-                    updateIncident { it.copy(recreation = RecoveryStage.DEFERRED, nextRestartAtMs = deadline) }
+                    updateIncident { it.copy(rebind = RecoveryStage.UNRESOLVED, recreation = RecoveryStage.DEFERRED,
+                        nextRebindAtMs = 0, nextRestartAtMs = deadline) }
                 }
                 recordHeal("self_restart_skipped_${decision.code}")
                 return@synchronized false
@@ -1262,18 +1290,22 @@ internal class McpMaintenance(
                 return@synchronized false
             }
             try {
-                updateIncident { it.copy(recreation = RecoveryStage.DISPATCHED, nextRestartAtMs = 0) }
+                updateIncident { it.copy(rebind = RecoveryStage.UNRESOLVED, recreation = RecoveryStage.DISPATCHED,
+                    nextRebindAtMs = 0, nextRestartAtMs = 0) }
             } catch (e: Exception) {
                 healPrefs.edit().remove(PREF_SELF_RESTART_PENDING_AT).commit()
                 SelfRestartLatch.release()
                 throw e
             }
+            probeBlindRebind.reset()
             true
         }
         if (!claimed) return
         recordHeal("self_restart_dispatching")
         val permit = newPermit {
-            writeRefusal() == null && ShizukuReadiness.assess().binderState != ShizukuBinderState.ATTACHED
+            val binder = ShizukuReadiness.assess().binderState
+            writeRefusal() == null && binder != ShizukuBinderState.ATTACHED &&
+                (!probeBlind || binder == ShizukuBinderState.UNAVAILABLE)
         }
         restartPermit.set(permit)
         try {
