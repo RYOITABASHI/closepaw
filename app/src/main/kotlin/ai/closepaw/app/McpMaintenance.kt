@@ -9,7 +9,9 @@ import ai.closepaw.mcp.McpSettingsStore
 import ai.closepaw.platform.virtualdisplay.ShizukuClient
 import ai.closepaw.platform.virtualdisplay.ShizukuHealGate
 import ai.closepaw.platform.virtualdisplay.VirtualDisplayPlatform
+import ai.closepaw.util.EventJournal
 import android.content.Context
+import android.content.SharedPreferences
 import android.database.ContentObserver
 import android.net.ConnectivityManager
 import android.net.Network
@@ -40,6 +42,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
 import android.content.pm.PackageManager
 import android.os.PowerManager
@@ -47,6 +50,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import org.json.JSONObject
 
 /** Background work scoped to the enabled MCP controller. */
 internal class McpMaintenance(
@@ -68,6 +72,8 @@ internal class McpMaintenance(
     private val restartPermit = AtomicReference<WritePermit?>(null)
     private var recoveryDeadlineJob: Job? = null
     private val probeBlindRebind = ProbeBlindRebindWindow()
+    private val selfRestartAttachment = SelfRestartAttachmentWindow()
+    private val healEvents = EventJournal { File(app.filesDir, "heal-events.jsonl") }
     private val incidentStore by lazy { ShizukuIncidentStore(healPrefs) }
     internal val coordinatorJournal by lazy {
         CoordinatorJournal.forProcess(File(app.filesDir, "shizuku-coordinator-operations"))
@@ -87,6 +93,7 @@ internal class McpMaintenance(
     }
 
     private val shizukuBinderDeadListener = Shizuku.OnBinderDeadListener {
+        selfRestartAttachment.binderDied(SystemClock.elapsedRealtime())
         scope.launch {
             ShizukuReadiness.observeBinder(::advanceCoordinatorGeneration)
             onBinderDeadWitness()
@@ -111,7 +118,7 @@ internal class McpMaintenance(
             checkRecovery()
         }
     }
-    private val healPrefs by lazy { app.getSharedPreferences(HEAL_PREFS, Context.MODE_PRIVATE) }
+    private val healPrefs by lazy { app.getSharedPreferences(SelfRestartDiagnostics.PREFS, Context.MODE_PRIVATE) }
     private val witnessStore by lazy { IdentityWitnessStore(app) }
     private val deathWitnessStore by lazy { DeathWitnessStore(app) }
 
@@ -835,6 +842,74 @@ internal class McpMaintenance(
         check(healPrefs.edit().remove(PREF_SELF_RESTART_PENDING_AT).remove(PREF_SELF_RESTART_PROCESS).commit())
     }
 
+    private fun selfRestartIncident(): SelfRestartIncident? {
+        val prefs = healPrefs
+        if (!prefs.contains(PREF_SELF_RESTART_INCIDENT_AT)) return null
+        return SelfRestartIncident(
+            startedAtWallMs = prefs.getLong(PREF_SELF_RESTART_INCIDENT_AT, 0),
+            attempts = prefs.getInt(PREF_SELF_RESTART_INCIDENT_ATTEMPTS, 0),
+            lastDispatchWallMs = prefs.getLong(PREF_SELF_RESTART_INCIDENT_LAST, 0).takeIf { it != 0L },
+        )
+    }
+
+    private fun SharedPreferences.Editor.putSelfRestartIncident(incident: SelfRestartIncident) =
+        putLong(PREF_SELF_RESTART_INCIDENT_AT, incident.startedAtWallMs)
+            .putInt(PREF_SELF_RESTART_INCIDENT_ATTEMPTS, incident.attempts)
+            .putLong(PREF_SELF_RESTART_INCIDENT_LAST, incident.lastDispatchWallMs ?: 0)
+
+    private fun migrateSelfRestartBudget() {
+        if (healPrefs.getBoolean(PREF_SELF_RESTART_MIGRATED, false)) return
+        // A deferred coordinator deadline can still encode the old 24-hour cap.
+        if ((incidentStore.open()?.nextRestartAtMs ?: 0) != 0L) {
+            updateIncident { it.copy(nextRestartAtMs = 0) }
+        }
+        check(healPrefs.edit().putBoolean(PREF_SELF_RESTART_MIGRATED, true).commit())
+    }
+
+    private fun observeSelfRestartAttachment(assessment: ShizukuReadinessAssessment) {
+        val attached = assessment.binderState == ShizukuBinderState.ATTACHED
+        val incident = selfRestartIncident()
+        val observed = selfRestartAttachment.updateIncident(
+            incident, attached, SystemClock.elapsedRealtime(), System.currentTimeMillis(),
+        )
+        if (observed != incident) {
+            if (incident != null && (incidentStore.open()?.nextRestartAtMs ?: 0) != 0L) {
+                updateIncident { it.copy(nextRestartAtMs = 0) }
+            }
+            val editor = healPrefs.edit()
+            if (observed == null) {
+                editor.remove(PREF_SELF_RESTART_INCIDENT_AT)
+                    .remove(PREF_SELF_RESTART_INCIDENT_ATTEMPTS)
+                    .remove(PREF_SELF_RESTART_INCIDENT_LAST)
+            } else {
+                editor.putSelfRestartIncident(observed)
+            }
+            check(editor.commit())
+        }
+        // A verified recreation proves the process changed. A still-detached binder can
+        // consume the remaining attempt once the existing trigger conditions are met.
+        if (!attached && incidentStore.open()?.recreation == RecoveryStage.VERIFIED) {
+            updateIncident { it.copy(recreation = RecoveryStage.UNRESOLVED) }
+        }
+    }
+
+    private fun appendSelfRestartDecision(
+        decision: SelfRestartDecision,
+        now: Long,
+        attempts: Int,
+        restarts24h: Int,
+    ): Job? = try {
+        healEvents.append(JSONObject()
+            .put("at_ms", now)
+            .put("decision", decision.name)
+            .put("reason_code", decision.code)
+            .put("incident_restarts", attempts)
+            .put("restarts_24h", restarts24h))
+    } catch (_: Exception) {
+        // Diagnostics must not prevent recovery.
+        null
+    }
+
     fun checkRecovery() {
         recoveryRequests.trySend(Unit)
     }
@@ -884,6 +959,8 @@ internal class McpMaintenance(
         val shizukuState = checkStep("shizuku") {
             ShizukuReadiness.observeBinder(::advanceCoordinatorGeneration)
             val previous = refreshShizukuReadiness()
+            migrateSelfRestartBudget()
+            observeSelfRestartAttachment(previous)
             if (!previous.ready && incidentStore.open() == null) updateIncident { it }
             drainCoordinatorOperations()
             reconcileShizuku()
@@ -894,6 +971,7 @@ internal class McpMaintenance(
             } else {
                 ShizukuReadiness.assess()
             }
+            observeSelfRestartAttachment(assessment)
             if (assessment.ready && incidentStore.open() != null) {
                 updateIncident {
                     it.copy(rebind = RecoveryStage.VERIFIED, readiness = RecoveryStage.VERIFIED)
@@ -1263,6 +1341,7 @@ internal class McpMaintenance(
     /** H-3: the detached force-stop + accessibility rebind sequence, under strict gates. */
     private suspend fun trySelfRestart(probeBlind: Boolean = false) {
         // The coordinator owns both automatic and watchdog-requested restart decisions.
+        var dispatchJournal: Job? = null
         val claimed = synchronized(this) {
             if (writeRefusal() != null ||
                 ShizukuReadiness.assess().binderState == ShizukuBinderState.ATTACHED
@@ -1271,45 +1350,61 @@ internal class McpMaintenance(
             if (incidentStore.open()?.restartDue(now) == false ||
                 (probeBlind && !probeBlindRebind.observe(SystemClock.elapsedRealtime(), binderUnavailable()))
             ) return@synchronized false
-            val history = SelfRestartPlan.parseHistory(healPrefs.getString(PREF_SELF_RESTART_HISTORY, null))
-            val decision = SelfRestartPlan.decide(
+            val history = SelfRestartPlan.parseHistory(healPrefs.getString(SelfRestartDiagnostics.HISTORY, null))
+            val incident = selfRestartIncident() ?: SelfRestartIncident(now)
+            var decision = SelfRestartPlan.decide(
                 activeRuns = activeRuns(),
                 vdBusy = vdBusy(),
                 adbConnected = channel.isConnected(),
                 nowWallMs = now,
                 historyWallMs = history,
+                incident = incident,
             )
+            // Atomically re-confirm idleness and refuse new session starts until this process dies.
+            if (decision == SelfRestartDecision.DISPATCH && !engageRestartLatch(SELF_RESTART_HOLD_MS)) {
+                decision = SelfRestartDecision.SKIP_ACTIVE_RUNS
+            }
+            val recent = SelfRestartPlan.recentHistory(history, now)
             if (decision != SelfRestartDecision.DISPATCH) {
+                try {
+                    val editor = healPrefs.edit()
+                    SelfRestartDiagnostics.writeDecision(editor, decision, now)
+                    synchronized(healPrefs) { editor.commit() }
+                } catch (_: Exception) {
+                    // Still record the journal and honor the policy decision.
+                }
+                appendSelfRestartDecision(decision, now, incident.attempts, recent.size)
                 if (decision == SelfRestartDecision.SKIP_INTERVAL || decision == SelfRestartDecision.SKIP_BUDGET) {
-                    val deadline = recoveryDeadline(history, now, SelfRestartPlan.MIN_INTERVAL_MS,
-                        SelfRestartPlan.MAX_PER_DAY, SelfRestartPlan.DAY_MS)
+                    val deadline = if (decision == SelfRestartDecision.SKIP_INTERVAL) {
+                        checkNotNull(incident.lastDispatchWallMs) + SelfRestartPlan.MIN_INTERVAL_MS
+                    } else {
+                        recoveryDeadline(history, now, 0, SelfRestartPlan.MAX_PER_DAY, SelfRestartPlan.DAY_MS)
+                    }
                     updateIncident { it.copy(rebind = RecoveryStage.UNRESOLVED, recreation = RecoveryStage.DEFERRED,
                         nextRebindAtMs = 0, nextRestartAtMs = deadline) }
                 }
                 recordHeal("self_restart_skipped_${decision.code}")
                 return@synchronized false
             }
-            // Atomically re-confirm idleness and refuse new session starts until this process dies.
-            if (!engageRestartLatch(SELF_RESTART_HOLD_MS)) {
-                recordHeal("self_restart_skipped_${SelfRestartDecision.SKIP_ACTIVE_RUNS.code}")
-                return@synchronized false
-            }
             // Persist before dispatch: this process will not survive a successful restart.
-            val persisted = healPrefs.edit()
-                .putString(PREF_SELF_RESTART_HISTORY, SelfRestartPlan.appendHistory(history, now))
-                .putLong(PREF_SELF_RESTART_PENDING_AT, now)
-                .putString(PREF_SELF_RESTART_PROCESS, PROCESS_ID)
-                .commit()
-            if (!persisted) {
-                SelfRestartLatch.release()
-                return@synchronized false
-            }
+            val attempted = incident.dispatched(now)
             try {
+                val editor = healPrefs.edit()
+                    .putSelfRestartIncident(attempted)
+                    .putString(SelfRestartDiagnostics.HISTORY, SelfRestartPlan.appendHistory(history, now))
+                    .putLong(PREF_SELF_RESTART_PENDING_AT, now)
+                    .putString(PREF_SELF_RESTART_PROCESS, PROCESS_ID)
+                SelfRestartDiagnostics.writeDecision(editor, decision, now)
+                if (!synchronized(healPrefs) { editor.commit() }) {
+                    SelfRestartLatch.release()
+                    return@synchronized false
+                }
+                dispatchJournal = appendSelfRestartDecision(decision, now, attempted.attempts, recent.size + 1)
                 updateIncident { it.copy(rebind = RecoveryStage.UNRESOLVED, recreation = RecoveryStage.DISPATCHED,
                     nextRebindAtMs = 0, nextRestartAtMs = 0) }
             } catch (e: Exception) {
-                healPrefs.edit().remove(PREF_SELF_RESTART_PENDING_AT).commit()
                 SelfRestartLatch.release()
+                healPrefs.edit().remove(PREF_SELF_RESTART_PENDING_AT).commit()
                 throw e
             }
             probeBlindRebind.reset()
@@ -1324,6 +1419,8 @@ internal class McpMaintenance(
         }
         restartPermit.set(permit)
         try {
+            // Give the pre-restart event a chance to reach disk without blocking recovery on it.
+            withTimeoutOrNull(SELF_RESTART_JOURNAL_WAIT_MS) { dispatchJournal?.join() }
             dispatchSelfRestart(permit.token)
         } finally {
             restartPermit.compareAndSet(permit, null)
@@ -1579,12 +1676,15 @@ internal class McpMaintenance(
         private const val PREF_START_HISTORY = "coordinatorStartHistory"
         private const val ROUTE_PROBE_TIMEOUT_MS = 10_000L
         private const val SELF_RESTART_DISPATCH_TIMEOUT_MS = 5_000L
+        private const val SELF_RESTART_JOURNAL_WAIT_MS = 1_000L
         private const val SELF_RESTART_HOLD_MS = 30_000L
         private const val SELF_RESTART_VERIFY_WINDOW_MS = 10 * 60_000L
-        private const val HEAL_PREFS = "mcp_shizuku_heal"
         private const val PREF_TERMINAL_INSTALL_KEY = "terminalInstallKey"
         private const val PREF_TERMINAL_PROBE_DEADLINE = "terminalProbeDeadline"
-        private const val PREF_SELF_RESTART_HISTORY = "selfRestartHistory"
+        private const val PREF_SELF_RESTART_MIGRATED = "selfRestartIncidentBudget"
+        private const val PREF_SELF_RESTART_INCIDENT_AT = "selfRestartIncidentAt"
+        private const val PREF_SELF_RESTART_INCIDENT_ATTEMPTS = "selfRestartIncidentAttempts"
+        private const val PREF_SELF_RESTART_INCIDENT_LAST = "selfRestartIncidentLast"
         private const val PREF_SELF_RESTART_PENDING_AT = "selfRestartPendingAt"
         private const val PREF_SELF_RESTART_PROCESS = "selfRestartProcess"
         private val PROCESS_ID = java.util.UUID.randomUUID().toString()

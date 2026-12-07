@@ -278,20 +278,93 @@ class MaintenancePolicyTest {
         assertEquals(false, ShizukuHealPlan.startBlockedByTerminal(cp, null))
     }
 
-    @Test fun selfRestartRequiresAnIdleDeviceAndRespectsItsBudget() {
+    @Test fun selfRestartDispatchesTwicePerIncidentAndEnforcesFiveMinuteSpacing() {
+        val first = 100_000_000L
+        val second = first + SelfRestartPlan.MIN_INTERVAL_MS
+        val incident = SelfRestartIncident(first - 120_000)
+        val afterFirst = incident.dispatched(first)
+        assertEquals(SelfRestartDecision.DISPATCH, SelfRestartPlan.decide(0, false, true, first, emptyList(), incident))
+        assertEquals(SelfRestartDecision.SKIP_INTERVAL,
+            SelfRestartPlan.decide(0, false, true, second - 1, listOf(first), afterFirst))
+        assertEquals(SelfRestartDecision.SKIP_INTERVAL,
+            SelfRestartPlan.decide(0, false, true, first - 1, listOf(first), afterFirst))
+        assertEquals(SelfRestartDecision.DISPATCH,
+            SelfRestartPlan.decide(0, false, true, second, listOf(first), afterFirst))
+        assertEquals(SelfRestartDecision.SKIP_INCIDENT_BUDGET, SelfRestartPlan.decide(
+            0, false, true, second + SelfRestartPlan.DAY_MS, listOf(first, second), afterFirst.dispatched(second),
+        ))
+    }
+
+    @Test fun stableAttachmentClosesTheIncidentAndRestoresItsBudget() {
+        val window = SelfRestartAttachmentWindow()
+        val start = 100_000_000L
+        val incident = SelfRestartIncident(start - 600_000).dispatched(start - 300_000).dispatched(start)
+        val end = SelfRestartPlan.STABLE_ATTACHMENT_MS
+        assertEquals(incident, window.updateIncident(incident, true, 0, start))
+        assertEquals(incident, window.updateIncident(incident, true, end - 1, start + end - 1))
+        assertEquals(null, window.updateIncident(incident, true, end, start + end))
+
+        val next = start + end + 1
+        val nextIncident = window.updateIncident(null, false, end + 1, next)
+        assertEquals(SelfRestartIncident(next), nextIncident)
+        assertEquals(SelfRestartDecision.DISPATCH,
+            SelfRestartPlan.decide(0, false, true, next, listOf(start - 300_000, start), nextIncident))
+    }
+
+    @Test fun binderDeathBetweenSamplesUsesTheCompletedAttachmentWindow() {
+        val window = SelfRestartAttachmentWindow()
+        val start = 100_000_000L
+        val incident = SelfRestartIncident(start - 300_000).dispatched(start)
+        val end = SelfRestartPlan.STABLE_ATTACHMENT_MS
+
+        window.updateIncident(incident, true, 0, start)
+        window.binderDied(end - 1)
+        assertEquals(incident, window.updateIncident(incident, false, end, start + end))
+
+        window.updateIncident(incident, true, end, start + end)
+        window.binderDied(2 * end)
+        val detachedAt = start + 2 * end
+        assertEquals(SelfRestartIncident(detachedAt),
+            window.updateIncident(incident, false, 2 * end, detachedAt))
+    }
+
+    @Test fun briefAttachmentAndRepeatedFlappingDoNotRestoreTheBudget() {
+        val window = SelfRestartAttachmentWindow()
+        val start = 100_000_000L
+        val incident = SelfRestartIncident(start - 600_000).dispatched(start - 300_000).dispatched(start)
+        val end = SelfRestartPlan.STABLE_ATTACHMENT_MS
+        assertEquals(incident, window.updateIncident(incident, true, 0, start))
+        assertEquals(incident, window.updateIncident(incident, false, end - 1, start + end - 1))
+        assertEquals(incident, window.updateIncident(incident, true, end, start + end))
+        assertEquals(incident, window.updateIncident(incident, true, 2 * end - 1, start + 2 * end - 1))
+        assertEquals(incident, window.updateIncident(incident, false, 2 * end, start + 2 * end))
+        assertEquals(SelfRestartDecision.SKIP_INCIDENT_BUDGET,
+            SelfRestartPlan.decide(0, false, true, start + 2 * end, listOf(start - 300_000, start), incident))
+    }
+
+    @Test fun legacyHistorySeedsOnlyTheGlobalGuardAndEntriesExpireAt24Hours() {
         val now = 10 * SelfRestartPlan.DAY_MS
-        assertEquals(SelfRestartDecision.DISPATCH, SelfRestartPlan.decide(0, false, true, now, emptyList()))
-        assertEquals(SelfRestartDecision.SKIP_ACTIVE_RUNS, SelfRestartPlan.decide(1, false, true, now, emptyList()))
-        assertEquals(SelfRestartDecision.SKIP_VD_BUSY, SelfRestartPlan.decide(0, true, true, now, emptyList()))
-        assertEquals(SelfRestartDecision.SKIP_ADB, SelfRestartPlan.decide(0, false, false, now, emptyList()))
-        val recent = now - SelfRestartPlan.MIN_INTERVAL_MS + 1
-        assertEquals(SelfRestartDecision.SKIP_INTERVAL, SelfRestartPlan.decide(0, false, true, now, listOf(recent)))
-        val spaced = listOf(now - 3 * 60 * 60_000L, now - 2 * 60 * 60_000L)
-        assertEquals(SelfRestartDecision.SKIP_BUDGET, SelfRestartPlan.decide(0, false, true, now, spaced))
-        val old = listOf(now - SelfRestartPlan.DAY_MS, now - SelfRestartPlan.DAY_MS - 1)
-        assertEquals(SelfRestartDecision.DISPATCH, SelfRestartPlan.decide(0, false, true, now, old))
-        // A clock that moved backwards makes the gate stricter, never looser.
-        assertEquals(SelfRestartDecision.SKIP_INTERVAL, SelfRestartPlan.decide(0, false, true, now, listOf(now + 5_000)))
+        val history = SelfRestartPlan.parseHistory("${now - 60_000},${now - 1}")
+        val newIncident = SelfRestartAttachmentWindow().updateIncident(null, false, 0, now)
+        assertEquals(SelfRestartIncident(now), newIncident)
+        assertEquals(SelfRestartDecision.DISPATCH, SelfRestartPlan.decide(0, false, true, now, history, newIncident))
+
+        val six = List(6) { now - (it + 1) * 3_600_000L }
+        assertEquals(SelfRestartDecision.SKIP_BUDGET, SelfRestartPlan.decide(0, false, true, now, six, newIncident))
+        assertEquals(SelfRestartDecision.DISPATCH, SelfRestartPlan.decide(
+            0, false, true, six.last() + SelfRestartPlan.DAY_MS, six, newIncident,
+        ))
+    }
+
+    @Test fun selfRestartPreservesRunVdAndAdbGateOrdering() {
+        val now = 100_000_000L
+        val history = List(6) { now - (it + 1) * 3_600_000L }
+        val recent = SelfRestartIncident(now).dispatched(now)
+        assertEquals(SelfRestartDecision.SKIP_ACTIVE_RUNS, SelfRestartPlan.decide(1, true, false, now, history, recent))
+        assertEquals(SelfRestartDecision.SKIP_VD_BUSY, SelfRestartPlan.decide(0, true, false, now, history, recent))
+        assertEquals(SelfRestartDecision.SKIP_INTERVAL, SelfRestartPlan.decide(0, false, false, now, history, recent))
+        assertEquals(SelfRestartDecision.SKIP_BUDGET, SelfRestartPlan.decide(0, false, false, now, history, null))
+        assertEquals(SelfRestartDecision.SKIP_ADB, SelfRestartPlan.decide(0, false, false, now, emptyList(), null))
     }
 
     @Test fun selfRestartHistoryRoundTripsAndStaysBounded() {
@@ -392,16 +465,25 @@ class MaintenancePolicyTest {
 
     @Test fun externalSelfRestartUsesTheH3GatesAndSharedHistory() {
         val now = 10 * SelfRestartPlan.DAY_MS
-        fun d(alive: Boolean = false, heal: Boolean = false, runs: Int = 0, vd: Boolean = false, h: List<Long> = emptyList()) =
-            ExternalSelfRestartPlan.decide(alive, heal, runs, vd, now, h)
+        fun d(
+            alive: Boolean = false,
+            heal: Boolean = false,
+            runs: Int = 0,
+            vd: Boolean = false,
+            h: List<Long> = emptyList(),
+            incident: SelfRestartIncident? = null,
+        ) = ExternalSelfRestartPlan.decide(alive, heal, runs, vd, now, h, incident)
         assertEquals(ExternalSelfRestartPlan.GO, d())
         assertEquals(ExternalSelfRestartPlan.NOT_NEEDED, d(alive = true, runs = 3))
         assertEquals(ExternalSelfRestartPlan.HEAL_IN_FLIGHT, d(heal = true))
         assertEquals(SelfRestartDecision.SKIP_ACTIVE_RUNS.code, d(runs = 1))
         assertEquals(SelfRestartDecision.SKIP_VD_BUSY.code, d(vd = true))
         // An H-3 dispatch a minute ago (shared history) blocks the watchdog, and vice versa.
-        assertEquals(SelfRestartDecision.SKIP_INTERVAL.code, d(h = listOf(now - 60_000)))
-        assertEquals(SelfRestartDecision.SKIP_BUDGET.code, d(h = listOf(now - 7_200_000, now - 3_600_000)))
+        val first = now - 600_000
+        val incident = SelfRestartIncident(first).dispatched(first)
+        assertEquals(SelfRestartDecision.SKIP_INTERVAL.code, d(incident = incident.dispatched(now - 60_000)))
+        assertEquals(SelfRestartDecision.SKIP_INCIDENT_BUDGET.code, d(incident = incident.dispatched(now - 300_000)))
+        assertEquals(SelfRestartDecision.SKIP_BUDGET.code, d(h = List(6) { now - (it + 1) * 3_600_000L }))
     }
 
     @Test fun watchdogOnlySubmitsRecoveryRequests() {

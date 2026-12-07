@@ -138,8 +138,8 @@ class ShizukuCoordinatorTest {
     @Test fun exhaustedDailyBudgetDefersEvenWithoutAdb() {
         val now = 100_000_000L
         val oldest = now - 7_200_000L
-        val history = listOf(oldest, now - 3_600_000L)
-        assertEquals(SelfRestartDecision.SKIP_BUDGET, SelfRestartPlan.decide(0, false, false, now, history))
+        val history = List(6) { oldest + it * 600_000L }
+        assertEquals(SelfRestartDecision.SKIP_BUDGET, SelfRestartPlan.decide(0, false, false, now, history, null))
         val deadline = recoveryDeadline(history, now, SelfRestartPlan.MIN_INTERVAL_MS,
             SelfRestartPlan.MAX_PER_DAY, SelfRestartPlan.DAY_MS)
         val deferred = ShizukuIncident(now, recreation = RecoveryStage.DEFERRED, nextRestartAtMs = deadline)

@@ -400,6 +400,7 @@ internal enum class SelfRestartDecision(val code: String) {
     SKIP_VD_BUSY("vd_busy"),
     SKIP_ADB("adb_unavailable"),
     SKIP_INTERVAL("interval"),
+    SKIP_INCIDENT_BUDGET("incident_budget"),
     SKIP_BUDGET("budget"),
 }
 
@@ -421,16 +422,59 @@ internal object SelfRestartLatch {
     fun isEngaged(nowElapsedMs: Long): Boolean = nowElapsedMs < engagedUntilElapsedMs
 }
 
+internal data class SelfRestartIncident(
+    val startedAtWallMs: Long,
+    val attempts: Int = 0,
+    val lastDispatchWallMs: Long? = null,
+) {
+    fun dispatched(nowWallMs: Long): SelfRestartIncident =
+        copy(attempts = attempts + 1, lastDispatchWallMs = nowWallMs)
+}
+
+/** A new process or maintenance instance must observe the full attachment window again. */
+internal class SelfRestartAttachmentWindow {
+    private var attachedSinceElapsedMs: Long? = null
+    private var stableBeforeDeath = false
+
+    /** Preserve a completed window if binder death lands between recovery samples. */
+    @Synchronized
+    fun binderDied(nowElapsedMs: Long) {
+        stableBeforeDeath = stableBeforeDeath || attachmentStable(nowElapsedMs)
+        attachedSinceElapsedMs = null
+    }
+
+    @Synchronized
+    fun updateIncident(
+        incident: SelfRestartIncident?,
+        attached: Boolean,
+        nowElapsedMs: Long,
+        nowWallMs: Long,
+    ): SelfRestartIncident? {
+        val previousIncident = incident.takeUnless { stableBeforeDeath }
+        stableBeforeDeath = false
+        if (!attached) {
+            attachedSinceElapsedMs = null
+            return previousIncident ?: SelfRestartIncident(nowWallMs)
+        }
+        if (attachedSinceElapsedMs == null) attachedSinceElapsedMs = nowElapsedMs
+        return previousIncident.takeUnless { attachmentStable(nowElapsedMs) }
+    }
+
+    private fun attachmentStable(nowElapsedMs: Long): Boolean =
+        attachedSinceElapsedMs?.let { nowElapsedMs - it >= SelfRestartPlan.STABLE_ATTACHMENT_MS } == true
+}
+
 internal object SelfRestartPlan {
-    const val MIN_INTERVAL_MS = 30 * 60_000L
-    const val MAX_PER_DAY = 2
+    const val STABLE_ATTACHMENT_MS = 10 * 60_000L
+    const val MIN_INTERVAL_MS = 5 * 60_000L
+    const val MAX_PER_INCIDENT = 2
+    const val MAX_PER_DAY = 6
     const val DAY_MS = 24 * 60 * 60_000L
     const val DISPATCHED_MARKER = "SELF_RESTART_DISPATCHED"
 
     /**
-     * [historyWallMs] is persisted wall-clock time because the process does not survive the
-     * restart. Entries in the future (clock moved back) count as recent, so a clock jump can
-     * only make the gate stricter.
+     * Persist wall-clock dispatch times across process death. Future entries also count as recent
+     * so a backward clock jump cannot loosen either dispatch guard.
      */
     fun decide(
         activeRuns: Int,
@@ -438,23 +482,26 @@ internal object SelfRestartPlan {
         adbConnected: Boolean,
         nowWallMs: Long,
         historyWallMs: List<Long>,
-    ): SelfRestartDecision {
-        val recent = historyWallMs.filter { nowWallMs - it < DAY_MS }
-        return when {
-            activeRuns > 0 -> SelfRestartDecision.SKIP_ACTIVE_RUNS
-            vdBusy -> SelfRestartDecision.SKIP_VD_BUSY
-            recent.any { nowWallMs - it < MIN_INTERVAL_MS } -> SelfRestartDecision.SKIP_INTERVAL
-            recent.size >= MAX_PER_DAY -> SelfRestartDecision.SKIP_BUDGET
-            !adbConnected -> SelfRestartDecision.SKIP_ADB
-            else -> SelfRestartDecision.DISPATCH
-        }
+        incident: SelfRestartIncident?,
+    ): SelfRestartDecision = when {
+        activeRuns > 0 -> SelfRestartDecision.SKIP_ACTIVE_RUNS
+        vdBusy -> SelfRestartDecision.SKIP_VD_BUSY
+        incident?.lastDispatchWallMs?.let { nowWallMs - it < MIN_INTERVAL_MS } == true ->
+            SelfRestartDecision.SKIP_INTERVAL
+        (incident?.attempts ?: 0) >= MAX_PER_INCIDENT -> SelfRestartDecision.SKIP_INCIDENT_BUDGET
+        recentHistory(historyWallMs, nowWallMs).size >= MAX_PER_DAY -> SelfRestartDecision.SKIP_BUDGET
+        !adbConnected -> SelfRestartDecision.SKIP_ADB
+        else -> SelfRestartDecision.DISPATCH
     }
 
     fun parseHistory(value: String?): List<Long> =
         value.orEmpty().split(',').mapNotNull { it.trim().toLongOrNull() }
 
+    fun recentHistory(history: List<Long>, nowWallMs: Long): List<Long> =
+        history.filter { nowWallMs - it < DAY_MS }
+
     fun appendHistory(history: List<Long>, nowWallMs: Long): String =
-        (history.filter { nowWallMs - it < DAY_MS } + nowWallMs).takeLast(MAX_PER_DAY * 2).joinToString(",")
+        (recentHistory(history, nowWallMs) + nowWallMs).takeLast(MAX_PER_DAY * 2).joinToString(",")
 
     /**
      * The manual recovery sequence (force-stop, then rebind accessibility), run in a detached shell
@@ -524,11 +571,12 @@ internal object ExternalSelfRestartPlan {
         vdBusy: Boolean,
         nowWallMs: Long,
         historyWallMs: List<Long>,
+        incident: SelfRestartIncident?,
     ): String = when {
         binderAlive -> NOT_NEEDED
         healInFlight -> HEAL_IN_FLIGHT
         // The watchdog runs its own shell, so ClosePaw's adb channel is not required here.
-        else -> when (val d = SelfRestartPlan.decide(activeRuns, vdBusy, true, nowWallMs, historyWallMs)) {
+        else -> when (val d = SelfRestartPlan.decide(activeRuns, vdBusy, true, nowWallMs, historyWallMs, incident)) {
             SelfRestartDecision.DISPATCH -> GO
             else -> d.code
         }

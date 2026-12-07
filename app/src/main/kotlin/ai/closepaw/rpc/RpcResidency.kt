@@ -1,5 +1,6 @@
 package ai.closepaw.rpc
 
+import ai.closepaw.app.SelfRestartDiagnostics
 import android.content.Context
 import android.os.Process
 import android.os.UserManager
@@ -156,7 +157,7 @@ object RpcResidency {
         val connection = RpcConnectionManager(
             app, endpoint, provider,
             stopAll = { RpcStopAllSignal.transportStopped() },
-            heartbeatFields = RpcHeartbeatFieldsProvider { heartbeatFields() },
+            heartbeatFields = RpcHeartbeatFieldsProvider { heartbeatFields(app) },
             resumePosition = { RpcResumePosition(capabilitiesDigest = capabilitiesDigest()) },
         )
         connection.start()
@@ -201,13 +202,13 @@ object RpcResidency {
 
     /**
      * Heartbeat extension fields (design 4.3): executor state, queue depth,
-     * last completed request, local ADB summary, capabilities digest. Read
-     * by the connection manager under its own lock; everything here is a
-     * cheap volatile read — the runtime keeps [channelState] fresh
+     * last completed request, local ADB summary, capabilities digest, and
+     * persisted self-restart diagnostics. The connection manager calls this
+     * on its IO worker. The runtime keeps [channelState] fresh
      * (re-read every [RpcSnapshotRefresh.INTERVAL_MS], plus on welcome and
      * around requests).
      */
-    private fun heartbeatFields(): Map<String, JsonElement> {
+    private fun heartbeatFields(app: Context): Map<String, JsonElement> {
         val fields = mutableMapOf<String, JsonElement>()
         channelState.snapshot?.let { snap ->
             fields["local_adb_state"] = JsonPrimitive(snap.adb.status.name)
@@ -226,6 +227,13 @@ object RpcResidency {
         fields["capabilities_digest"] = JsonPrimitive(capabilitiesDigest())
         manager?.snapshot?.value?.credentialState?.let {
             fields["credential_state"] = JsonPrimitive(it.name)
+        }
+        runCatching { SelfRestartDiagnostics.read(app) }.getOrNull()?.let { heal ->
+            fields["heal_last_decision"] = JsonPrimitive(heal.lastDecision)
+            fields["heal_decision_at"] = JsonPrimitive(heal.decisionAtMs?.let {
+                Instant.ofEpochMilli(it).toString()
+            })
+            fields["heal_restarts_24h"] = JsonPrimitive(heal.restarts24h)
         }
         return fields
     }
