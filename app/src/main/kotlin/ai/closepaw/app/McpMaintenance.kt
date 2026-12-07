@@ -11,6 +11,7 @@ import ai.closepaw.platform.virtualdisplay.ShizukuHealGate
 import ai.closepaw.platform.virtualdisplay.VirtualDisplayPlatform
 import ai.closepaw.util.EventJournal
 import android.content.Context
+import android.content.SharedPreferences
 import android.database.ContentObserver
 import android.net.ConnectivityManager
 import android.net.Network
