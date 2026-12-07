@@ -1,5 +1,6 @@
 package ai.closepaw.rpc
 
+import ai.closepaw.util.EventJournal
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
@@ -8,6 +9,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.os.UserManager
 import android.util.Log
+import java.io.File
 import java.time.Instant
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
@@ -40,6 +42,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
+import org.json.JSONObject
 
 class RpcConnectionManager(
     context: Context,
@@ -55,6 +58,10 @@ class RpcConnectionManager(
         private var hasBuiltClientAuth = false
     }
 
+    private val app = context.applicationContext
+    private val authJournal = EventJournal { File(app.createDeviceProtectedStorageContext().filesDir, "auth-events.jsonl") }
+    private var lastAuthTransition: RpcAuthTransition? = null
+    private var authHistoryLoaded = false
     private val connectivity = checkNotNull(context.applicationContext.getSystemService(ConnectivityManager::class.java))
     private val users = checkNotNull(context.applicationContext.getSystemService(UserManager::class.java))
     private val power = context.applicationContext.getSystemService(PowerManager::class.java)
@@ -109,6 +116,19 @@ class RpcConnectionManager(
                 publish()
             }
             worker.launch {
+                val last = runCatching {
+                    authJournal.latest()?.let {
+                        RpcAuthTransition(
+                            RpcAuthTransitionKind.valueOf(it.getString("event")),
+                            Instant.parse(it.getString("at")),
+                        )
+                    }
+                }.getOrNull()
+                synchronized(lock) {
+                    if (scope !== worker) return@launch
+                    if (lastAuthTransition == null) lastAuthTransition = last
+                    authHistoryLoaded = true
+                }
                 while (true) {
                     val sleep = synchronized(lock) {
                         if (scope !== worker) return@launch
@@ -171,7 +191,7 @@ class RpcConnectionManager(
             synchronized(lock) {
                 if (scope !== worker) return@launch
                 networkDirty = networkDirty || networkChanged
-                tick()
+                if (authHistoryLoaded) tick()
             }
         }
     }
@@ -204,7 +224,7 @@ class RpcConnectionManager(
         if (status.state == RpcCredentialState.EXPIRED) {
             if (socket != null) closeSocket("credentials_unavailable")
             localAuthRetry.clear()
-            move(RpcLifecycleEvent.AUTH_FAILURE)
+            move(RpcLifecycleEvent.AUTH_FAILURE, "credentials_expired")
             return
         }
 
@@ -256,10 +276,10 @@ class RpcConnectionManager(
             explicitRetry = false
             if (lifecycle.state in setOf(RpcState.AUTH_BLOCKED, RpcState.ACTIVE, RpcState.BACKOFF)) {
                 closeSocket("reconnect_requested")
-                move(RpcLifecycleEvent.EXPLICIT_RETRY)
+                move(RpcLifecycleEvent.EXPLICIT_RETRY, "explicit_retry")
             }
         } else if (localAuthRetry.isDue(lifecycle.state, status.state, now())) {
-            move(RpcLifecycleEvent.EXPLICIT_RETRY)
+            move(RpcLifecycleEvent.EXPLICIT_RETRY, "local_retry_timer")
         }
         move(RpcLifecycleEvent.DRAINED)
         move(RpcLifecycleEvent.NETWORK_READY)
@@ -293,7 +313,7 @@ class RpcConnectionManager(
         } catch (error: Exception) {
             val reason = rpcClientAuthFailureReason(error)
             closeSocket(reason)
-            move(localAuthRetry.onBuildFailure(hasBuiltClientAuth, now()))
+            move(localAuthRetry.onBuildFailure(hasBuiltClientAuth, now()), "client_auth_unavailable")
             scheduleRetry(null)
             Log.w("ClosePawMcpAudit", reason)
             return
@@ -438,6 +458,9 @@ class RpcConnectionManager(
             put("client_monotonic_ms", at)
             put("stop_all", stopped)
             put("connection_state", lifecycle.state.name)
+            put("auth_blocked", lifecycle.state == RpcState.AUTH_BLOCKED)
+            put("auth_last_transition", JsonPrimitive(lastAuthTransition?.kind?.name))
+            put("auth_last_transition_at", JsonPrimitive(lastAuthTransition?.at?.toString()))
             put("power_save", power?.isPowerSaveMode == true)
             put("network_type", when {
                 capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "wifi"
@@ -469,7 +492,7 @@ class RpcConnectionManager(
         } else {
             RpcLifecycleEvent.IO_FAILURE
         }
-        move(event)
+        move(event, reason)
         if (event != RpcLifecycleEvent.AUTH_FAILURE) scheduleRetry(retryAfterMs)
     }
 
@@ -495,8 +518,21 @@ class RpcConnectionManager(
         disconnectReason = reason
     }
 
-    private fun move(event: RpcLifecycleEvent) {
+    private fun move(event: RpcLifecycleEvent, reason: String? = null) {
+        val previous = lifecycle.state
         lifecycle.move(event)
+        val kind = rpcAuthTransitionKind(previous, lifecycle.state, event, lastAuthTransition?.kind)
+        if (kind != null) {
+            val transition = RpcAuthTransition(kind, Instant.now())
+            lastAuthTransition = transition
+            runCatching {
+                authJournal.append(JSONObject().apply {
+                    put("event", kind.name)
+                    put("at", transition.at.toString())
+                    put("reason", reason)
+                })
+            }
+        }
         if (lifecycle.state != RpcState.AUTH_BLOCKED) localAuthRetry.clear()
         publish()
     }

@@ -46,6 +46,13 @@ internal sealed interface ShizukuInventory {
     }
 }
 
+/** Only automatic, detached-binder checks may inspect a live server during a busy session. */
+internal fun mayInspectBusyServer(
+    refusal: CoordinatorRefusal?,
+    automatic: Boolean,
+    binderUnavailable: Boolean,
+): Boolean = refusal == CoordinatorRefusal.BUSY && automatic && binderUnavailable
+
 internal enum class RecoveryStage {
     PENDING, DEFERRED, DISPATCHED, VERIFIED, UNRESOLVED, DUPLICATE
 }

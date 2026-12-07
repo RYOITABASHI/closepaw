@@ -1055,7 +1055,18 @@ internal class McpMaintenance(
 
     private suspend fun reconcileShizuku(operation: CoordinatorOperation? = null) {
         val refusal = writeRefusal()
-        if (operation == null && (refusal != null || !binderUnavailable())) probeBlindRebind.reset()
+        val detached = binderUnavailable()
+        if (operation == null && (refusal != null || !detached)) probeBlindRebind.reset()
+        val inspectOnly = mayInspectBusyServer(refusal, operation == null, detached)
+        if (inspectOnly) {
+            val inventory = readInventory()
+            if (inventory is ShizukuInventory.One && binderUnavailable() &&
+                writeRefusal().let { it == null || it == CoordinatorRefusal.BUSY }
+            ) {
+                reconcileLiveServer(inventory.identity, inspectOnly = true)
+            }
+            return
+        }
         if (refusal != null) return refuse(operation, refusal)
         if (!ShizukuHealGate.tryClaimHeal()) return refuse(operation, CoordinatorRefusal.BUSY)
         try {
@@ -1105,7 +1116,11 @@ internal class McpMaintenance(
         trySelfRestart(probeBlind = true)
     }
 
-    private suspend fun reconcileLiveServer(identity: ShizukuServerIdentity.Present) {
+    private suspend fun reconcileLiveServer(identity: ShizukuServerIdentity.Present, inspectOnly: Boolean = false) {
+        // Binder delivery is asynchronous. Check each monitoring pass, independently of F2's cooldown.
+        if (binderUnavailable() && awaitShizukuBinder(CONFIRM_DOWN_MS, pollMs = 100L)) return
+        // Busy checks only observe delivery. Leave the incident and restart schedule alone.
+        if (inspectOnly) return
         val evidence = "${identity.pid}:${identity.startTicks}"
         val now = System.currentTimeMillis()
         val incident = incidentStore.open()
@@ -1118,7 +1133,7 @@ internal class McpMaintenance(
             recordHeal("shizuku_alive_but_unreachable", "server_pid=${identity.pid}")
             return
         }
-        if (now < incident.nextRebindAtMs) return
+        if (now < incident.nextRebindAtMs || writeRefusal() != null) return
         updateIncident { it.copy(rebind = RecoveryStage.UNRESOLVED, nextRebindAtMs = 0) }
         captureBeforeShizukuWrite()
         trySelfRestart()
