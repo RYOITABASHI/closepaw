@@ -163,7 +163,12 @@ data class RpcResponse(
             put("accepted_at", at.toString())
         }
 
-        fun failure(requestId: String, at: Instant, code: RpcErrorCode): JsonObject = buildJsonObject {
+        fun failure(
+            requestId: String,
+            at: Instant,
+            code: RpcErrorCode,
+            reason: String? = null,
+        ): JsonObject = buildJsonObject {
             put("request_id", requestId)
             put("phase", "FINAL")
             put("status", when (code) {
@@ -175,7 +180,7 @@ data class RpcResponse(
             put("finished_at", at.toString())
             putJsonObject("error") {
                 put("code", code.name)
-                put("message", code.name)
+                put("message", reason ?: code.name)
                 put("retryable", code == RpcErrorCode.BUSY)
             }
         }

@@ -55,11 +55,13 @@ class RpcCoreTest {
         assertTrue(ledger.admit("device", req, false, now) is LedgerAdmission.New)
         assertTrue(ledger.admit("device", req, false, now) is LedgerAdmission.Replay)
         assertTrue(ledger.admit("device", request(), false, now) is LedgerAdmission.Replay)
-        assertEquals(LedgerAdmission.Denied(RpcErrorCode.POLICY_DENIED), ledger.admit(
+        val conflicting = ledger.admit(
             "device", request().copy(params = buildJsonObject { put("different", true) }), false, now,
-        ))
-        assertEquals(LedgerAdmission.Denied(RpcErrorCode.NONCE_REPLAY),
-            ledger.admit("device", request("different").copy(nonce = req.nonce), false, now))
+        ) as LedgerAdmission.Denied
+        assertEquals(RpcErrorCode.POLICY_DENIED, conflicting.code)
+        val nonceReplay = ledger.admit("device", request("different").copy(nonce = req.nonce), false, now)
+            as LedgerAdmission.Denied
+        assertEquals(RpcErrorCode.NONCE_REPLAY, nonceReplay.code)
         assertTrue(ledger.start("device", req.requestId))
         ledger.prune(now.plusSeconds(100 * 86400L))
         assertEquals(ExecutionState.RUNNING, ledger.lookup("device", req.requestId)?.state)
@@ -77,7 +79,8 @@ class RpcCoreTest {
         val safe = request("safe", RetryPolicy.SAFE_RETRY)
         ledger.admit("device", never, false, now)
         ledger.admit("device", retry, false, now)
-        assertEquals(LedgerAdmission.Denied(RpcErrorCode.POLICY_DENIED), ledger.admit("device", safe, false, now))
+        val unsafeRetry = ledger.admit("device", safe, false, now) as LedgerAdmission.Denied
+        assertEquals(RpcErrorCode.POLICY_DENIED, unsafeRetry.code)
         assertTrue(ledger.admit("device", safe, true, now) is LedgerAdmission.New)
         val reopened = RpcLedger(store, recoveredAt = now)
         assertTrue(reopened.admit("device", never, false, now) is LedgerAdmission.Replay)

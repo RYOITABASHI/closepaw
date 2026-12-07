@@ -89,7 +89,7 @@ data class LedgerRecord(
 sealed interface LedgerAdmission {
     data class New(val record: LedgerRecord) : LedgerAdmission
     data class Replay(val record: LedgerRecord) : LedgerAdmission
-    data class Denied(val code: RpcErrorCode) : LedgerAdmission
+    data class Denied(val code: RpcErrorCode, val reason: String = code.name) : LedgerAdmission
 }
 
 class RpcLedger(
@@ -161,10 +161,10 @@ class RpcLedger(
         val nonceHash = digest(request.nonce)
         val nonceOwner = nonces[deviceId to nonceHash]
         if (nonceOwner != null && nonceOwner != request.requestId) {
-            return LedgerAdmission.Denied(RpcErrorCode.NONCE_REPLAY)
+            return LedgerAdmission.Denied(RpcErrorCode.NONCE_REPLAY, "NONCE_REPLAY: ledger_replay_nonce_owner_mismatch")
         }
         if (nonceOwner == null && !rememberDelivery(deviceId, request.requestId, previous.requestId, nonceHash, now)) {
-            return LedgerAdmission.Denied(RpcErrorCode.BUSY)
+            return LedgerAdmission.Denied(RpcErrorCode.BUSY, "BUSY: ledger_replay_delivery_capacity")
         }
         return LedgerAdmission.Replay(previous)
     }
@@ -183,10 +183,10 @@ class RpcLedger(
             // Exact redelivery can repeat its own nonce. A fresh nonce is consumed even on replay.
             val nonceOwner = nonces[deviceId to nonceHash]
             if (nonceOwner != null && nonceOwner != request.requestId) {
-                return LedgerAdmission.Denied(RpcErrorCode.NONCE_REPLAY)
+                return LedgerAdmission.Denied(RpcErrorCode.NONCE_REPLAY, "NONCE_REPLAY: ledger_existing_request_nonce_owner_mismatch")
             }
             if (nonceOwner == null && !rememberDelivery(deviceId, request.requestId, previous.requestId, nonceHash, now)) {
-                return LedgerAdmission.Denied(RpcErrorCode.BUSY)
+                return LedgerAdmission.Denied(RpcErrorCode.BUSY, "BUSY: ledger_existing_request_delivery_capacity")
             }
             if (mayResume && (request.retryPolicy != RetryPolicy.SAFE_RETRY || desiredState)) {
                 resumable.remove(id)
@@ -194,25 +194,29 @@ class RpcLedger(
             }
             return LedgerAdmission.Replay(previous)
         }
-        if (deviceId to nonceHash in nonces) return LedgerAdmission.Denied(RpcErrorCode.NONCE_REPLAY)
+        if (deviceId to nonceHash in nonces) {
+            return LedgerAdmission.Denied(RpcErrorCode.NONCE_REPLAY, "NONCE_REPLAY: ledger_new_request_nonce_already_used")
+        }
         if (request.retryPolicy == RetryPolicy.SAFE_RETRY && !desiredState) {
-            return LedgerAdmission.Denied(RpcErrorCode.POLICY_DENIED)
+            return LedgerAdmission.Denied(RpcErrorCode.POLICY_DENIED, "ledger_safe_retry_requires_desired_state")
         }
         if (request.nonce.isBlank() || (request.safety.safetyClass != SafetyClass.READ_ONLY &&
                 request.idempotencyKey.isNullOrBlank())) {
-            return LedgerAdmission.Denied(RpcErrorCode.INVALID_ARGUMENT)
+            return LedgerAdmission.Denied(RpcErrorCode.INVALID_ARGUMENT, "INVALID_ARGUMENT: ledger_required_nonce_or_idempotency_key_blank")
         }
         val keyed = request.idempotencyKey?.let { byKey[deviceId to it] }
         if (keyed != null) {
             if (keyed.method != request.method || keyed.paramsHash != paramsHash) {
-                return LedgerAdmission.Denied(RpcErrorCode.POLICY_DENIED)
+                return LedgerAdmission.Denied(RpcErrorCode.POLICY_DENIED, "ledger_idempotency_method_or_params_mismatch")
             }
             if (!rememberDelivery(deviceId, request.requestId, keyed.requestId, nonceHash, now)) {
-                return LedgerAdmission.Denied(RpcErrorCode.BUSY)
+                return LedgerAdmission.Denied(RpcErrorCode.BUSY, "BUSY: ledger_keyed_delivery_capacity")
             }
             return LedgerAdmission.Replay(keyed)
         }
-        if (!hasCapacity()) return LedgerAdmission.Denied(RpcErrorCode.BUSY)
+        if (!hasCapacity()) {
+            return LedgerAdmission.Denied(RpcErrorCode.BUSY, "BUSY: ledger_new_request_capacity")
+        }
         val record = LedgerRecord(deviceId, request.requestId, request.idempotencyKey, nonceHash,
             request.method, paramsHash, requestHash, now.toString(), request.retryPolicy, request.safety.safetyClass)
         save(snapshot.copy(records = snapshot.records + record))
