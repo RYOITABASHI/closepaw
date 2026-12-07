@@ -70,7 +70,7 @@ internal class RpcMethodExecutor(
             }
         } catch (failure: RpcMethodExecutorFailure) {
             RpcExecutionResult(
-                RpcResponse.failure(request.requestId, clock.wallTime(), failure.code),
+                RpcResponse.failure(request.requestId, clock.wallTime(), failure.code, failure.reason),
                 EffectVerification.NOT_APPLIED,
             )
         } catch (cancelled: CancellationException) {
@@ -144,7 +144,7 @@ internal class RpcMethodExecutor(
             ) {
                 fail(RpcErrorCode.PRECONDITION_FAILED)
             }
-            execution.checkpoint()?.let { fail(it) }
+            execution.checkpointDenial()?.let { fail(it.code, it.reason) }
             val changed = snapshot.wirelessEnabled != enabled
             if (changed) {
                 // The settings put is a single synchronous-scale effect, so
@@ -154,7 +154,7 @@ internal class RpcMethodExecutor(
                 when (val commit = execution.commit {
                     runBlocking { device.setWirelessDebugging(enabled) }
                 }) {
-                    is CommitDecision.Denied -> fail(commit.code)
+                    is CommitDecision.Denied -> fail(commit.code, commit.reason)
                     is CommitDecision.Committed -> Unit
                 }
             }
@@ -190,7 +190,7 @@ internal class RpcMethodExecutor(
         startedAt: Instant,
     ): RpcExecutionResult {
         return device.withRecoveryWrite {
-            execution.checkpoint()?.let { fail(it) }
+            execution.checkpointDenial()?.let { fail(it.code, it.reason) }
             val reconnected = try {
                 device.reconnectAdb {
                     // Last gate before the current client generation is
@@ -200,10 +200,10 @@ internal class RpcMethodExecutor(
                     if (device.snapshot().adb.paired != true) {
                         throw GateAbort(RpcErrorCode.PRECONDITION_FAILED)
                     }
-                    execution.checkpoint()?.let { throw GateAbort(it) }
+                    execution.checkpointDenial()?.let { throw GateAbort(it.code, it.reason) }
                 }
             } catch (abort: GateAbort) {
-                fail(abort.code)
+                fail(abort.code, abort.reason)
             }
             if (!reconnected) fail(RpcErrorCode.PRECONDITION_FAILED)
             val body = successBody(
@@ -305,14 +305,15 @@ internal class RpcMethodExecutor(
     private fun JsonObject?.stringValue(key: String): String? =
         (this?.get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
 
-    private class GateAbort(val code: RpcErrorCode) : RuntimeException()
+    private class GateAbort(val code: RpcErrorCode, val reason: String? = null) : RuntimeException()
 }
 
-private fun fail(code: RpcErrorCode): Nothing = throw RpcMethodExecutorFailure(code)
+private fun fail(code: RpcErrorCode, reason: String? = null): Nothing =
+    throw RpcMethodExecutorFailure(code, reason)
 
 // Failure carrier for the file-local fail(): deliberate method failures are
 // caught in execute() and returned as FINAL failure bodies.
-private class RpcMethodExecutorFailure(val code: RpcErrorCode) : RuntimeException()
+private class RpcMethodExecutorFailure(val code: RpcErrorCode, val reason: String?) : RuntimeException()
 
 /**
  * Build squad B's method registry from squad C's catalog (integration).

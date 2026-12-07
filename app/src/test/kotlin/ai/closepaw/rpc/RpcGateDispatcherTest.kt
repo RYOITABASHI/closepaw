@@ -16,7 +16,7 @@ class RpcGateDispatcherTest {
         var epoch: Long? = 1
         var credentials: Boolean? = true
         var safe: Boolean? = true
-        var lease = WriteLease("lease", 1, wall, wall.plusSeconds(120),
+        var lease: WriteLease? = WriteLease("lease", 1, wall, wall.plusSeconds(120),
             setOf(SafetyClass.WRITE_RECOVERY), elapsed, 120_000)
         val stop = RpcStopAllState(false)
         val deadlines = RpcClockOffset(this).apply { updateOffset(0) }
@@ -57,8 +57,8 @@ class RpcGateDispatcherTest {
             RpcErrorCode.SAFETY_STATE_UNKNOWN to { safe = null },
             RpcErrorCode.SAFETY_STATE_UNKNOWN to { deadlines.updateOffset(300_001) },
             RpcErrorCode.POLICY_DENIED to { elapsed += 120_000 },
-            RpcErrorCode.POLICY_DENIED to { lease = lease.copy(expiresAt = wall) },
-            RpcErrorCode.POLICY_DENIED to { lease = lease.copy(connectionEpoch = 2) },
+            RpcErrorCode.POLICY_DENIED to { lease = lease!!.copy(expiresAt = wall) },
+            RpcErrorCode.POLICY_DENIED to { lease = lease!!.copy(connectionEpoch = 2) },
             RpcErrorCode.UNKNOWN_METHOD to { descriptor = null },
             RpcErrorCode.POLICY_DENIED to { descriptor = descriptor!!.copy(uiEffect = UiEffect.UNKNOWN) },
             RpcErrorCode.INVALID_ARGUMENT to { descriptor = descriptor!!.copy(validateParams = { false }) },
@@ -66,17 +66,76 @@ class RpcGateDispatcherTest {
         )
         for ((code, fail) in checks) {
             val fixture = Fixture().apply(fail)
-            assertEquals(WriteDecision.Denied(code), fixture.evaluate())
+            assertEquals(code, (fixture.evaluate() as WriteDecision.Denied).code)
         }
         val fixture = Fixture()
         val first = fixture.request("same")
         assertTrue(fixture.evaluate(first) is WriteDecision.Allowed)
         val reuse = fixture.request("other").copy(nonce = first.nonce)
-        assertEquals(WriteDecision.Denied(RpcErrorCode.NONCE_REPLAY), fixture.evaluate(reuse))
+        assertEquals(RpcErrorCode.NONCE_REPLAY, (fixture.evaluate(reuse) as WriteDecision.Denied).code)
         val conflicting = fixture.request("same").copy(params = kotlinx.serialization.json.buildJsonObject {
             put("flag", kotlinx.serialization.json.JsonPrimitive(true))
         })
-        assertEquals(WriteDecision.Denied(RpcErrorCode.POLICY_DENIED), fixture.evaluate(conflicting))
+        assertEquals(RpcErrorCode.POLICY_DENIED, (fixture.evaluate(conflicting) as WriteDecision.Denied).code)
+    }
+
+    @Test fun leaseDenialsIdentifyTheFailedCondition() = runBlocking {
+        val checks: List<Pair<String, Fixture.() -> Unit>> = listOf(
+            "lease_missing" to { lease = null },
+            "lease_id_blank" to { lease = lease!!.copy(leaseId = "") },
+            "lease_epoch_mismatch" to { lease = lease!!.copy(connectionEpoch = 2) },
+            "lease_class_not_allowed" to { lease = lease!!.copy(allowedClasses = setOf(SafetyClass.DEVICE_CONTROL)) },
+            "lease_wall_before_issued" to { lease = lease!!.copy(issuedAt = wall.plusSeconds(1)) },
+            "lease_expired" to { lease = lease!!.copy(expiresAt = wall.minusSeconds(1)) },
+            "lease_monotonic_budget_exceeded" to { elapsed += 120_000 },
+            "lease_remaining_below_minimum" to {
+                descriptor = descriptor!!.copy(minimumLeaseRemainingMs = 120_001)
+            },
+        )
+        for ((reason, fail) in checks) {
+            val fixture = Fixture().apply(fail)
+            val decision = fixture.evaluate() as WriteDecision.Denied
+            assertEquals(reason, RpcErrorCode.POLICY_DENIED, decision.code)
+            assertEquals(reason, decision.reason.substringBefore(':'))
+        }
+    }
+
+    @Test fun descriptorDenialsIdentifyTheFailedCondition() = runBlocking {
+        val checks: List<Pair<String, RpcMethodDescriptor.() -> RpcMethodDescriptor>> = listOf(
+            "descriptor_is_write_mismatch" to { copy(safetyClass = SafetyClass.READ_ONLY) },
+            "descriptor_safety_class_mismatch" to { copy(safetyClass = SafetyClass.DEVICE_CONTROL) },
+            "descriptor_ui_effect_mismatch" to { copy(uiEffect = UiEffect.UNKNOWN) },
+        )
+        for ((reason, mutate) in checks) {
+            val fixture = Fixture()
+            fixture.descriptor = fixture.descriptor!!.mutate()
+            val decision = fixture.evaluate() as WriteDecision.Denied
+            assertEquals(reason, RpcErrorCode.POLICY_DENIED, decision.code)
+            assertEquals(reason, decision.reason.substringBefore(':'))
+        }
+
+        val fixture = Fixture()
+        val request = fixture.request()
+        fixture.descriptor = fixture.descriptor!!.copy(safetyClass = SafetyClass.OWNER_INTERACTIVE)
+        val ownerRequest = request.copy(safety = request.safety.copy(safetyClass = SafetyClass.OWNER_INTERACTIVE))
+        val ownerDenial = fixture.evaluate(ownerRequest) as WriteDecision.Denied
+        assertEquals(RpcErrorCode.POLICY_DENIED, ownerDenial.code)
+        assertEquals("descriptor_owner_interactive", ownerDenial.reason.substringBefore(':'))
+
+        fixture.descriptor = fixture.descriptor!!.copy(safetyClass = SafetyClass.WRITE_RECOVERY)
+        val uiRequest = request.copy(safety = request.safety.copy(uiEffect = UiEffect.UNKNOWN))
+        val uiDenial = fixture.evaluate(uiRequest) as WriteDecision.Denied
+        assertEquals(RpcErrorCode.POLICY_DENIED, uiDenial.code)
+        assertEquals("request_ui_effect_mismatch", uiDenial.reason.substringBefore(':'))
+    }
+
+    @Test fun dispatchIncludesLeaseDenialInResponse() = runBlocking {
+        val fixture = Fixture().apply { lease = null }
+        val response = fixture.dispatcher.dispatch(fixture.offer(), { error("Denied write accepted") }) {
+            error("Denied write executed")
+        }
+        assertEquals(RpcError(RpcErrorCode.POLICY_DENIED, "lease_missing", retryable = false),
+            RpcResponse.fromJson(response).error)
     }
 
     @Test fun stopAllBetweenStartAndCommitEvenIfCleared() = runBlocking {
@@ -86,9 +145,10 @@ class RpcGateDispatcherTest {
         fixture.stop.transition(true)
         fixture.stop.transition(false)
         assertEquals(RpcErrorCode.STOP_ALL_ACTIVE, fixture.gate.revalidate(permit))
-        assertEquals(CommitDecision.Denied(RpcErrorCode.STOP_ALL_ACTIVE), fixture.gate.commit(permit) {
+        val denied = fixture.gate.commit(permit) {
             error("Stale permit committed")
-        })
+        } as CommitDecision.Denied
+        assertEquals(RpcErrorCode.STOP_ALL_ACTIVE, denied.code)
     }
 
     @Test fun writeExecutionIsSerialized() = runBlocking {

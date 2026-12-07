@@ -82,22 +82,24 @@ class RpcMethodsTest {
             } else {
                 stack.request("set_wireless_debugging", enabledParams(true))
             }
-            assertEquals(WriteDecision.Denied(code), evaluate(stack, request))
+            assertEquals(code, (evaluate(stack, request) as WriteDecision.Denied).code)
         }
 
         // Unknown STOP-ALL state (never determined) denies as unknown,
         // never as clear.
         val undetermined = RpcTestStack(FakeDevice(), stopAllInitial = null).apply { grantLease() }
         assertEquals(
-            WriteDecision.Denied(RpcErrorCode.SAFETY_STATE_UNKNOWN),
-            evaluate(undetermined, undetermined.request("set_wireless_debugging", enabledParams(true))),
+            RpcErrorCode.SAFETY_STATE_UNKNOWN,
+            (evaluate(undetermined, undetermined.request("set_wireless_debugging", enabledParams(true)))
+                as WriteDecision.Denied).code,
         )
 
         // Precondition failure: enabling while Wi-Fi is unavailable.
         val noWifi = RpcTestStack(FakeDevice().apply { wifi = false }).apply { grantLease() }
         assertEquals(
-            WriteDecision.Denied(RpcErrorCode.PRECONDITION_FAILED),
-            evaluate(noWifi, noWifi.request("set_wireless_debugging", enabledParams(true))),
+            RpcErrorCode.PRECONDITION_FAILED,
+            (evaluate(noWifi, noWifi.request("set_wireless_debugging", enabledParams(true)))
+                as WriteDecision.Denied).code,
         )
 
         // Nonce replay across different requests is denied.
@@ -105,7 +107,7 @@ class RpcMethodsTest {
         val first = replay.request("set_wireless_debugging", enabledParams(true), key = "k1", nonce = "n1")
         assertTrue(evaluate(replay, first) is WriteDecision.Allowed)
         val reused = replay.request("set_wireless_debugging", enabledParams(true), key = "k2", nonce = "n1")
-        assertEquals(WriteDecision.Denied(RpcErrorCode.NONCE_REPLAY), evaluate(replay, reused))
+        assertEquals(RpcErrorCode.NONCE_REPLAY, (evaluate(replay, reused) as WriteDecision.Denied).code)
     }
 
     @Test fun writesUseGateAndDesiredState() = runTest {
@@ -150,11 +152,23 @@ class RpcMethodsTest {
         assertEquals("UNKNOWN_METHOD", body.errorCode())
     }
 
+    @Test fun restartReturnsLeaseDenialBeforeDisconnect() = runTest {
+        val device = FakeDevice()
+        val stack = RpcTestStack(device).apply { grantLease() }
+        device.beforeDisconnectCheck = { stack.state.lease = null }
+
+        val response = RpcResponse.fromJson(stack.call(stack.request("restart_local_adb")))
+
+        assertEquals(RpcError(RpcErrorCode.POLICY_DENIED, "lease_missing", retryable = false), response.error)
+        assertEquals(0, device.reconnects)
+    }
+
     private class FakeDevice : RpcDevice {
         var wifi = true
         var enabled = false
         var writes = 0
         var reconnects = 0
+        var beforeDisconnectCheck: () -> Unit = {}
         override suspend fun snapshot() = RpcDeviceSnapshot(
             wirelessEnabled = enabled, wifiAvailable = wifi, safetyKnown = true,
             canWriteSettings = true, adb = RpcAdbState(RpcAdbStatus.AUTHENTICATED, paired = true),
@@ -164,6 +178,7 @@ class RpcMethodsTest {
             this.enabled = enabled
         }
         override suspend fun reconnectAdb(beforeDisconnect: suspend () -> Unit): Boolean {
+            beforeDisconnectCheck()
             beforeDisconnect()
             reconnects++
             return true

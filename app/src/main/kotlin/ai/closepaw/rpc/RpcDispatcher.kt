@@ -35,13 +35,20 @@ class RpcExecution internal constructor(
     private val checkTime: () -> RpcErrorCode?,
 ) {
     /** Call at each safe cancellation point. */
-    fun checkpoint(): RpcErrorCode? = checkTime() ?: permit?.let(gate::revalidate)
+    fun checkpoint(): RpcErrorCode? = checkpointDenial()?.code
+
+    internal fun checkpointDenial(): WriteDecision.Denied? = checkTime()?.let {
+        WriteDecision.Denied(it, "${it.name}: execution_checkpoint")
+    } ?: permit?.let(gate::revalidateDenial)
 
     /** Performs the immediate side effect under the STOP-ALL transition lock. */
     fun <T> commit(effect: () -> T): CommitDecision<T> {
-        val writePermit = permit ?: return CommitDecision.Denied(RpcErrorCode.POLICY_DENIED)
-        val reason = checkTime()
-        return if (reason == null) gate.commit(writePermit, effect) else CommitDecision.Denied(reason)
+        val writePermit = permit ?: return CommitDecision.Denied(
+            RpcErrorCode.POLICY_DENIED, "commit_permit_missing",
+        )
+        val code = checkTime()
+        return if (code == null) gate.commit(writePermit, effect)
+        else CommitDecision.Denied(code, "${code.name}: execution_commit_time")
     }
 }
 
@@ -100,11 +107,13 @@ class RpcDispatcher(
         }
         try {
             return withContext(Dispatchers.IO) {
-                gate.common(ticket.connectionEpoch)?.let { return@withContext failure(ticket, it) }
+                gate.commonDenial(ticket.connectionEpoch)?.let {
+                    return@withContext failure(ticket, it.code, it.reason)
+                }
                 try {
                     when (val replay = gate.ledger.replayIfKnown(ticket.deviceId, ticket.request, clock.wallTime())) {
                         is LedgerAdmission.Replay -> return@withContext replay.record.replay(ticket.request.requestId)
-                        is LedgerAdmission.Denied -> return@withContext failure(ticket, replay.code)
+                        is LedgerAdmission.Denied -> return@withContext failure(ticket, replay.code, replay.reason)
                         else -> Unit
                     }
                 } catch (_: Exception) {
@@ -146,7 +155,7 @@ class RpcDispatcher(
             if (descriptor.isWrite) {
                 when (val decision = gate.evaluate(device, ticket.connectionEpoch, request,
                     ticket.deadline, ticket.safetyEpoch)) {
-                    is WriteDecision.Denied -> return failure(ticket, decision.code)
+                    is WriteDecision.Denied -> return failure(ticket, decision.code, decision.reason)
                     is WriteDecision.Replay -> return decision.record.replay(id)
                     is WriteDecision.Allowed -> {
                         permit = decision.permit
@@ -158,26 +167,31 @@ class RpcDispatcher(
                     ?: gate.descriptorDenial(descriptor, request, write = false)
                 if (reason != null) return failure(ticket, reason)
                 when (val decision = gate.ledger.admit(device, request, descriptor.desiredState, clock.wallTime())) {
-                    is LedgerAdmission.Denied -> return failure(ticket, decision.code)
+                    is LedgerAdmission.Denied -> return failure(ticket, decision.code, decision.reason)
                     is LedgerAdmission.Replay -> return decision.record.replay(id)
                     is LedgerAdmission.New -> admitted = decision.record
                 }
             }
             onAccepted(checkNotNull(admitted).replay(id))
-            val beforeStart = permit?.let(gate::revalidate)
-                ?: gate.common(ticket.connectionEpoch) ?: deadlines.check(ticket.deadline, descriptor.isWrite)
+            val beforeStart = permit?.let(gate::revalidateDenial)
+                ?: gate.commonDenial(ticket.connectionEpoch)
+                ?: deadlines.check(ticket.deadline, descriptor.isWrite)?.let {
+                    WriteDecision.Denied(it, "${it.name}: dispatch_before_start")
+                }
             if (beforeStart != null) {
-                return finish(ticket, failure(ticket, beforeStart), EffectVerification.NOT_APPLIED)
+                return finish(ticket, failure(ticket, beforeStart.code, beforeStart.reason),
+                    EffectVerification.NOT_APPLIED)
             }
             val startError = if (permit != null) {
-                gate.start(permit)
+                gate.startDenial(permit)
             } else if (gate.ledger.start(device, id)) {
                 null
             } else {
-                RpcErrorCode.DUPLICATE_REQUEST
+                WriteDecision.Denied(RpcErrorCode.DUPLICATE_REQUEST, "DUPLICATE_REQUEST: dispatch_ledger_start")
             }
             if (startError != null) {
-                return finish(ticket, failure(ticket, startError), EffectVerification.NOT_APPLIED)
+                return finish(ticket, failure(ticket, startError.code, startError.reason),
+                    EffectVerification.NOT_APPLIED)
             }
             started = true
 
@@ -188,13 +202,14 @@ class RpcDispatcher(
                         RpcErrorCode.MAX_RUNTIME_EXCEEDED
                     } else null
             }
-            execution.checkpoint()?.let {
-                return finish(ticket, failure(ticket, it), EffectVerification.NOT_APPLIED)
+            execution.checkpointDenial()?.let {
+                return finish(ticket, failure(ticket, it.code, it.reason), EffectVerification.NOT_APPLIED)
             }
             val result = execute(execution)
-            val checkpoint = execution.checkpoint()
+            val completionDenial = execution.checkpointDenial()
             permit?.let(gate::close)
-            val response = if (checkpoint == null) result.response else {
+            val response = if (completionDenial == null) result.response else {
+                val checkpoint = completionDenial.code
                 val field = when (checkpoint) {
                     RpcErrorCode.DEADLINE_EXCEEDED -> "completed_after_deadline"
                     RpcErrorCode.MAX_RUNTIME_EXCEEDED -> "completed_after_max_runtime"
@@ -205,7 +220,7 @@ class RpcDispatcher(
                     else -> JsonPrimitive(true)
                 }))
                 if (checkpoint == RpcErrorCode.DEADLINE_EXCEEDED || checkpoint == RpcErrorCode.MAX_RUNTIME_EXCEEDED) {
-                    JsonObject(metadata + failure(ticket, checkpoint))
+                    JsonObject(metadata + failure(ticket, checkpoint, completionDenial.reason))
                 } else metadata
             }
             return finish(ticket, response, result.verification)
@@ -236,8 +251,8 @@ class RpcDispatcher(
         return response
     }
 
-    private fun failure(ticket: RpcDispatchTicket, code: RpcErrorCode): JsonObject =
-        RpcResponse.failure(ticket.request.requestId, clock.wallTime(), code)
+    private fun failure(ticket: RpcDispatchTicket, code: RpcErrorCode, reason: String? = null): JsonObject =
+        RpcResponse.failure(ticket.request.requestId, clock.wallTime(), code, reason)
 
     private fun remove(ticket: RpcDispatchTicket): Boolean {
         val pending = tickets[ticket.deviceId] ?: return false
