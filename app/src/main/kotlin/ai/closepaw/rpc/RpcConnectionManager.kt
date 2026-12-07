@@ -7,6 +7,7 @@ import android.net.NetworkCapabilities
 import android.os.PowerManager
 import android.os.SystemClock
 import android.os.UserManager
+import android.util.Log
 import java.time.Instant
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
@@ -48,12 +49,19 @@ class RpcConnectionManager(
     private val heartbeatFields: RpcHeartbeatFieldsProvider = RpcHeartbeatFieldsProvider { emptyMap() },
     private val resumePosition: () -> RpcResumePosition = { RpcResumePosition() },
 ) : RpcTransport {
+    private companion object {
+        // Residency can replace the manager without restarting the process.
+        @Volatile
+        private var hasBuiltClientAuth = false
+    }
+
     private val connectivity = checkNotNull(context.applicationContext.getSystemService(ConnectivityManager::class.java))
     private val users = checkNotNull(context.applicationContext.getSystemService(UserManager::class.java))
     private val power = context.applicationContext.getSystemService(PowerManager::class.java)
     private val lock = Any()
     private val pulse = Channel<Unit>(Channel.CONFLATED)
     private val lifecycle = RpcLifecycle()
+    private val localAuthRetry = RpcLocalAuthRetry()
     private val epoch = RpcEpoch()
     private val snapshots = MutableStateFlow(RpcConnectionSnapshot())
     private val frames = MutableSharedFlow<RpcInboundFrame>(extraBufferCapacity = 16)
@@ -195,6 +203,7 @@ class RpcConnectionManager(
         }
         if (status.state == RpcCredentialState.EXPIRED) {
             if (socket != null) closeSocket("credentials_unavailable")
+            localAuthRetry.clear()
             move(RpcLifecycleEvent.AUTH_FAILURE)
             return
         }
@@ -249,6 +258,8 @@ class RpcConnectionManager(
                 closeSocket("reconnect_requested")
                 move(RpcLifecycleEvent.EXPLICIT_RETRY)
             }
+        } else if (localAuthRetry.isDue(lifecycle.state, status.state, now())) {
+            move(RpcLifecycleEvent.EXPLICIT_RETRY)
         }
         move(RpcLifecycleEvent.DRAINED)
         move(RpcLifecycleEvent.NETWORK_READY)
@@ -277,8 +288,18 @@ class RpcConnectionManager(
 
     private fun connect(boundNetwork: Network) {
         val identity = status.identity ?: return
+        val auth = try {
+            credentials.buildClientAuth(identity)
+        } catch (error: Exception) {
+            val reason = rpcClientAuthFailureReason(error)
+            closeSocket(reason)
+            move(localAuthRetry.onBuildFailure(hasBuiltClientAuth, now()))
+            scheduleRetry(null)
+            Log.w("ClosePawMcpAudit", reason)
+            return
+        }
+        hasBuiltClientAuth = true
         try {
-            val auth = credentials.buildClientAuth(identity)
             val connectionClient = auth.clientBuilder()
                 .socketFactory(boundNetwork.socketFactory)
                 .dns(Dns { hostname -> boundNetwork.getAllByName(hostname).toList() })
@@ -476,6 +497,7 @@ class RpcConnectionManager(
 
     private fun move(event: RpcLifecycleEvent) {
         lifecycle.move(event)
+        if (lifecycle.state != RpcState.AUTH_BLOCKED) localAuthRetry.clear()
         publish()
     }
 
