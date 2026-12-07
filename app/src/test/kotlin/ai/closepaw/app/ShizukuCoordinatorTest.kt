@@ -13,6 +13,14 @@ import org.junit.rules.TemporaryFolder
 class ShizukuCoordinatorTest {
     @get:Rule val temporary = TemporaryFolder()
 
+    @Test fun onlyAutomaticDetachedBinderChecksMayInspectWhileBusy() {
+        for (refusal in CoordinatorRefusal.values()) {
+            assertEquals(refusal == CoordinatorRefusal.BUSY, mayInspectBusyServer(refusal, true, true))
+            assertFalse(mayInspectBusyServer(refusal, false, true))
+            assertFalse(mayInspectBusyServer(refusal, true, false))
+        }
+    }
+
     @Test fun concurrentShellRequestsStartExactlyOnce() {
         assumeTrue(File("/proc/uptime").canRead())
         val prerequisites = ProcessBuilder("sh", "-c", "command -v flock").start()
