@@ -70,6 +70,39 @@ internal fun rpcAuthFailureEvent(userUnlocked: Boolean, credentialState: RpcCred
         RpcLifecycleEvent.AUTH_FAILURE
     }
 
+/** A deadline exists only for a block caused by local client auth assembly. */
+internal class RpcLocalAuthRetry {
+    private var retryAt: Long? = null
+
+    fun onBuildFailure(hasBuiltClientAuth: Boolean, nowMs: Long): RpcLifecycleEvent {
+        if (!hasBuiltClientAuth) return RpcLifecycleEvent.AUTH_FAILURE_RETRYABLE
+        retryAt = nowMs + 120_000L
+        return RpcLifecycleEvent.AUTH_FAILURE
+    }
+
+    fun isDue(state: RpcState, credentialState: RpcCredentialState, nowMs: Long): Boolean =
+        state == RpcState.AUTH_BLOCKED &&
+            (credentialState == RpcCredentialState.ENROLLED || credentialState == RpcCredentialState.EXPIRING_SOON) &&
+            retryAt?.let { nowMs >= it } == true
+
+    fun clear() {
+        retryAt = null
+    }
+}
+
+internal fun rpcClientAuthFailureReason(error: Exception): String {
+    val type = error.javaClass.simpleName.ifEmpty { "Exception" }.take(64)
+    // Provider messages can contain key aliases, certificate details or paths.
+    // Retain only complete, known-safe messages. Truncating arbitrary text can still expose secrets.
+    val message = when (val raw = error.message) {
+        null, "" -> "no_message"
+        "Keystore operation failed", "User not authenticated", "Key permanently invalidated",
+        "Failed to obtain information about private key", "Required value was null.", "Check failed." -> raw
+        else -> "message_redacted"
+    }
+    return "client_auth_unavailable:$type:$message"
+}
+
 /**
  * Whether a live connection manager is missing its method runtime only
  * because the enrolled identity was not readable when the manager was
