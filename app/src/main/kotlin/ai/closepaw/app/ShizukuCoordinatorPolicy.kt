@@ -57,6 +57,26 @@ internal enum class RecoveryStage {
     PENDING, DEFERRED, DISPATCHED, VERIFIED, UNRESOLVED, DUPLICATE
 }
 
+internal object LiveServerRebindTiming {
+    const val CONFIRMED_REPLACEMENT_MS = 60_000L
+    // Keep the conservative observation window aligned with the repeat-dispatch floor.
+    const val REBIND_SPACING_MS = SelfRestartPlan.MIN_INTERVAL_MS
+
+    fun canAccelerate(replacementVerified: Boolean, binderUnavailable: Boolean, attempts: Int): Boolean =
+        replacementVerified && binderUnavailable && attempts == 0
+
+    /** In-memory evidence. The durable incident retains the conservative deadline. */
+    class Replacement(
+        val identity: ShizukuServerIdentity.Present,
+        observedAtElapsedMs: Long,
+    ) {
+        val deadlineElapsedMs = observedAtElapsedMs + CONFIRMED_REPLACEMENT_MS
+
+        fun due(identity: ShizukuServerIdentity.Present, nowElapsedMs: Long, binderUnavailable: Boolean): Boolean =
+            this.identity == identity && binderUnavailable && nowElapsedMs >= deadlineElapsedMs
+    }
+}
+
 internal data class ShizukuIncident(
     val openedAtMs: Long,
     val spawn: RecoveryStage = RecoveryStage.PENDING,

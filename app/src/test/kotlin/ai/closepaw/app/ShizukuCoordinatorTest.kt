@@ -91,6 +91,37 @@ class ShizukuCoordinatorTest {
         assertEquals(RecoveryStage.PENDING, incident.readiness)
     }
 
+    @Test fun confirmedReplacementRequiresFirstAttemptAndUnavailableBinder() {
+        assertTrue(LiveServerRebindTiming.canAccelerate(true, true, 0))
+        assertFalse(LiveServerRebindTiming.canAccelerate(false, true, 0))
+        assertFalse(LiveServerRebindTiming.canAccelerate(true, false, 0))
+        assertFalse(LiveServerRebindTiming.canAccelerate(true, true, 1))
+    }
+
+    @Test fun confirmedReplacementRequiresOneMinuteAndTheSameServerGeneration() {
+        val identity = ShizukuServerIdentity.Present(42, 172)
+        val replacement = LiveServerRebindTiming.Replacement(identity, observedAtElapsedMs = 10)
+        assertEquals(60_010L, replacement.deadlineElapsedMs)
+        assertFalse(replacement.due(identity, 60_009, binderUnavailable = true))
+        assertTrue(replacement.due(identity, 60_010, binderUnavailable = true))
+        assertFalse(replacement.due(identity, 60_010, binderUnavailable = false))
+        assertFalse(replacement.due(identity.copy(startTicks = 173), 60_010, binderUnavailable = true))
+    }
+
+    @Test fun acceleratedObservationDoesNotShortenTheRepeatDispatchFloor() {
+        val first = 100_000_000L
+        val incident = SelfRestartIncident(first).dispatched(first)
+        val fastDeadline = first + LiveServerRebindTiming.CONFIRMED_REPLACEMENT_MS
+        val repeatDeadline = first + LiveServerRebindTiming.REBIND_SPACING_MS
+        assertEquals(first + 300_000L, repeatDeadline)
+        assertEquals(SelfRestartDecision.SKIP_INTERVAL,
+            SelfRestartPlan.decide(0, false, true, fastDeadline, listOf(first), incident))
+        assertEquals(SelfRestartDecision.SKIP_INTERVAL,
+            SelfRestartPlan.decide(0, false, true, repeatDeadline - 1, listOf(first), incident))
+        assertEquals(SelfRestartDecision.DISPATCH,
+            SelfRestartPlan.decide(0, false, true, repeatDeadline, listOf(first), incident))
+    }
+
     @Test fun probeBlindWindowRequiresTwoMinutes() {
         val window = ProbeBlindRebindWindow()
         assertFalse(window.observe(10, binderUnavailable = true))
