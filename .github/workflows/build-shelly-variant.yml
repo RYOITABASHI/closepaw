@@ -45,6 +45,7 @@ jobs:
           --tests 'ai.closepaw.tool.ToolRouterTest'
           --tests 'ai.closepaw.l10n.HardcodedUiStringsTest'
           --tests 'ai.closepaw.app.MaintenancePolicyTest'
+          --tests 'ai.closepaw.app.ShizukuCoordinatorTest'
           --tests 'ai.closepaw.app.AdbTrustRepairPlanTest'
           --tests 'ai.closepaw.app.AdbTrustRepairTest'
           --tests 'ai.closepaw.adb.AdbTrustProbeTest'
