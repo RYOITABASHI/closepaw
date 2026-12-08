@@ -1,6 +1,7 @@
 package ai.closepaw.app
 
 import ai.closepaw.adb.AdbShellChannel
+import ai.closepaw.adb.LOCAL_ADB_DRILL_ENABLED
 import ai.closepaw.browser.cdp.shizuku.ShizukuUserServiceProvider
 import ai.closepaw.browser.cdp.shizuku.UserServiceTransport
 import ai.closepaw.browser.cdp.wireless.AdbWirelessManager
@@ -934,6 +935,7 @@ internal class McpMaintenance(
         val adb = checkStep("adb") {
             when {
                 channel.isConnected() -> "connected"
+                LOCAL_ADB_DRILL_ENABLED && channel.isDrillHeld() -> "unavailable"
                 !channel.paired -> "unpaired"
                 automaticHealingStopped -> "unavailable"
                 else -> {
@@ -1540,6 +1542,11 @@ internal class McpMaintenance(
             !SelfRestartLatch.isEngaged(SystemClock.elapsedRealtime())
     }
 
+    internal val rpcDrillScope: CoroutineScope get() = scope
+
+    internal fun rpcDrillCanArm(): Boolean =
+        LOCAL_ADB_DRILL_ENABLED && rpcRecoverySafe() == true && writeRefusal() == null
+
     internal fun rpcVirtualDisplayActive(): Boolean = isVirtualDisplaySessionActive()
 
     internal suspend fun <T> withRpcRecoveryWrite(block: suspend () -> T): T =
@@ -1565,6 +1572,7 @@ internal class McpMaintenance(
 
     private suspend fun checkAccessibility() {
         if (accessibilitySettingOn(app) && AgentService.instance != null) return
+        if (LOCAL_ADB_DRILL_ENABLED && channel.isDrillHeld()) return
         if (!claimRecovery()) return
         val direct = app.canWriteSecureSettings()
         if (!direct && !channel.isConnected()) {
