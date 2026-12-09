@@ -407,7 +407,7 @@ internal sealed interface AtomicRecoveryOutcome {
     /** The shared start record says a start happened < grace ago on this boot. */
     data object StartGuarded : AtomicRecoveryOutcome
     data object StartDenied : AtomicRecoveryOutcome
-    data class Died(val terminalInstallKey: String?, val terminal: Boolean) : AtomicRecoveryOutcome
+    data class Died(val terminalInstallKey: String?, override val terminal: Boolean) : AtomicRecoveryOutcome
     data class Duplicate(val pids: List<Int>) : AtomicRecoveryOutcome
     /** pid:startTicks changed (or was unreadable) between samples. No regeneration happened. */
     data class Unstable(val detail: String) : AtomicRecoveryOutcome
