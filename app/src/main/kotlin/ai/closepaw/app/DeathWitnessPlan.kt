@@ -49,6 +49,15 @@ internal data class DeathHarvest(
     val adbdCgroup: String?,
     val wifiRecLines: List<String>,
     val launch: DeathLaunchEvidence? = null,
+    /**
+     * Item 7: unfiltered `-v epoch` lines of [death - 75 s, death + 5 s] read after recovery. Merged
+     * into [DeathSnapshot.preDeathWindow] by [DeathWitnessPlan.completeHarvest], which empties this.
+     */
+    val windowLines: List<String> = emptyList(),
+    /** Item 7: post-death adb host history (`post-D|` / `post-L|` lines); merged like [windowLines]. */
+    val adbHostLines: List<String> = emptyList(),
+    /** Item 7: post-death `dumpsys battery` / `dumpsys usb` state lines (not the at-death state). */
+    val powerLines: List<String> = emptyList(),
 )
 
 /**
@@ -94,6 +103,16 @@ internal data class DeathSnapshot(
     val preRecoveryLogcat: List<String> = emptyList(),
     val preRecoveryCapturedAtMs: Long? = null,
     val preRecoveryLaunch: DeathLaunchEvidence? = null,
+    /** Item 7: USB / charging state read at capture; null when it could not be read. */
+    val power: DeathPowerState? = null,
+    /** Item 7: sanitized adb host history (see [DeathPowerWitness]); no key material. */
+    val adbHostHistory: List<String> = emptyList(),
+    /** Item 7: unfiltered `-v epoch` lines of [death - 75 s, death + 5 s], priority-capped. */
+    val preDeathWindow: List<String> = emptyList(),
+    /** Item 7: pre-death time span the window covers (latest line <= death minus earliest line). */
+    val preDeathCoverageMs: Long = 0L,
+    /** Item 7: [preDeathCoverageMs] >= [DeathWitnessPlan.COVERAGE_REQUIRED_MS]. */
+    val preDeathCoverageOk: Boolean = false,
 )
 
 /**
@@ -130,8 +149,24 @@ internal object DeathWitnessPlan {
     const val EVENTS_KEEP_BYTES = 64 * 1024
     const val SNAPSHOTS_KEPT = 3
 
-    private const val SPOOL_MAX_LINES = 400
-    private const val SPOOL_MAX_BYTES = 24 * 1024
+    /** Rolling spool on disk (item 7: unfiltered, priority-capped; was 400 lines / 24 KiB filtered). */
+    const val SPOOL_MAX_LINES = 2_500
+    const val SPOOL_MAX_BYTES = 160 * 1024
+
+    /** The 5-minute pre-recovery copy embedded in a snapshot. */
+    const val SNAPSHOT_RECOVERY_MAX_LINES = 600
+    const val SNAPSHOT_RECOVERY_MAX_BYTES = 48 * 1024
+
+    /** Item 7 pre-death window: [death - 75 s, death + 5 s]; >= 60 s of pre-death log is required. */
+    const val WINDOW_BEFORE_MS = 75_000L
+    const val WINDOW_AFTER_MS = 5_000L
+    const val COVERAGE_REQUIRED_MS = 60_000L
+    const val WINDOW_MAX_LINES = 1_500
+    const val WINDOW_MAX_BYTES = 96 * 1024
+    const val LINE_MAX_CHARS = 400
+
+    /** First-sample look-back and the largest unfiltered fetch of one spool pass. */
+    const val SPOOL_FETCH_MAX_BYTES = 160 * 1024
     const val HARVEST_LOGCAT_MAX_LINES = 200
     const val HARVEST_LOGCAT_MAX_BYTES = 64 * 1024
     const val HARVEST_WIFI_MAX_LINES = 200
@@ -145,6 +180,9 @@ internal object DeathWitnessPlan {
     private const val SECTION_IDENT = "===DEATH_IDENT==="
     private const val SECTION_WIFI = "===DEATH_WIFI==="
     private const val SECTION_LAUNCH = "===DEATH_LAUNCH==="
+    private const val SECTION_WINDOW = "===DEATH_WINDOW==="
+    private const val SECTION_ADBHOST = "===DEATH_ADBHOST==="
+    private const val SECTION_POWER = "===DEATH_POWER==="
     private const val LAUNCH_STDERR_BYTES = 8 * 1024
     private const val LAUNCH_STATUS_BYTES = 2 * 1024
 
@@ -206,7 +244,9 @@ internal object DeathWitnessPlan {
         ring: List<DeathRingEvent>,
         trigger: DeathTrigger = DeathTrigger.BINDER_DEAD,
         logcatSpool: List<String> = emptyList(),
-    ): DeathSnapshot = DeathSnapshot(
+        power: DeathPowerState? = null,
+        adbHostHistory: List<String> = emptyList(),
+    ): DeathSnapshot = withWindow(DeathSnapshot(
         detectedAtMs = detectedAtMs,
         detectedUptimeS = detectedUptimeS,
         lastServer = lastSeen.server,
@@ -220,10 +260,45 @@ internal object DeathWitnessPlan {
         lastAdbdIdentity = lastSeen.adbdIdentity,
         lastSystemServer = lastSeen.systemServer,
         preRecoveryLogcat = mergeLogcatSpool(emptyList(), logcatSpool, detectedAtMs),
-    )
+        power = power,
+        adbHostHistory = DeathPowerWitness.mergeAdbHostHistory(emptyList(), adbHostHistory),
+    ), mergeWindow(emptyList(), logcatSpool, detectedAtMs))
 
+    /**
+     * Stores the harvest. Its pre-death window lines and post-death adb host lines are folded into
+     * the snapshot's own fields (one copy of each, with coverage recomputed) and removed from the
+     * stored harvest object so the JSON does not carry them twice.
+     */
     fun completeHarvest(snapshot: DeathSnapshot, harvest: DeathHarvest): DeathSnapshot =
-        snapshot.copy(pendingHarvest = false, harvest = harvest)
+        withWindow(
+            snapshot.copy(
+                pendingHarvest = false,
+                harvest = harvest.copy(windowLines = emptyList(), adbHostLines = emptyList()),
+                adbHostHistory = DeathPowerWitness.mergeAdbHostHistory(snapshot.adbHostHistory, harvest.adbHostLines),
+            ),
+            mergeWindow(snapshot.preDeathWindow, harvest.windowLines, snapshot.detectedAtMs),
+        )
+
+    /**
+     * Folds a newer logcat spool read into a snapshot taken from an older one (the spool pass that
+     * runs after the death was captured): the 5-minute recovery copy and the pre-death window both
+     * grow toward what the spool holds, never shrink.
+     */
+    fun refreshFromSpool(snapshot: DeathSnapshot, spool: List<String>): DeathSnapshot =
+        withWindow(
+            snapshot.copy(preRecoveryLogcat = mergeLogcatSpool(snapshot.preRecoveryLogcat, spool, snapshot.detectedAtMs)),
+            mergeWindow(snapshot.preDeathWindow, spool, snapshot.detectedAtMs),
+        )
+
+    /** Replaces the snapshot's window and recomputes the coverage fields from it. */
+    fun withWindow(snapshot: DeathSnapshot, window: List<String>): DeathSnapshot {
+        val coverage = windowCoverageMs(window, snapshot.detectedAtMs)
+        return snapshot.copy(
+            preDeathWindow = window,
+            preDeathCoverageMs = coverage,
+            preDeathCoverageOk = coverage >= COVERAGE_REQUIRED_MS,
+        )
+    }
 
     fun encodeSnapshot(snapshot: DeathSnapshot): String = buildJsonObject {
         put("detectedAtMs", snapshot.detectedAtMs)
@@ -236,10 +311,18 @@ internal object DeathWitnessPlan {
         put("preRecoveryLogcat", kotlinx.serialization.json.JsonArray(snapshot.preRecoveryLogcat.map(::JsonPrimitive)))
         put("preRecoveryCapturedAtMs", snapshot.preRecoveryCapturedAtMs?.let(::JsonPrimitive) ?: JsonNull)
         put("preRecoveryLaunch", snapshot.preRecoveryLaunch?.let(::encodeLaunch) ?: JsonNull)
+        put("power", snapshot.power?.let(DeathPowerWitness::encode) ?: JsonNull)
+        put("adbHostHistory", kotlinx.serialization.json.JsonArray(snapshot.adbHostHistory.map(::JsonPrimitive)))
+        put("preDeathWindow", kotlinx.serialization.json.JsonArray(snapshot.preDeathWindow.map(::JsonPrimitive)))
+        put("preDeathCoverageMs", snapshot.preDeathCoverageMs)
+        put("preDeathCoverageOk", snapshot.preDeathCoverageOk)
         put("attribution", buildJsonObject {
             put("status", "unresolved")
             val missing = buildList {
                 if (snapshot.preRecoveryLogcat.isEmpty()) add("pre_recovery_logcat_window")
+                if (!snapshot.preDeathCoverageOk) add("pre_death_window_60s")
+                if (snapshot.power == null) add("usb_charging_state")
+                if (snapshot.adbHostHistory.isEmpty()) add("adb_host_history")
                 if (snapshot.lastServer !is WitnessObs.Seen) add("last_server_identity")
                 if (snapshot.lastWatchdog !is WitnessObs.Seen) add("last_watchdog_identity")
                 if (snapshot.lastAdbdIdentity !is WitnessObs.Seen) add("last_adbd_start_ticks")
@@ -283,6 +366,11 @@ internal object DeathWitnessPlan {
         val tail = (root["ringTail"] as? kotlinx.serialization.json.JsonArray)?.mapNotNull {
             decodeEvent(it.toString())
         } ?: emptyList()
+        fun stringList(key: String): List<String> = (root[key] as? kotlinx.serialization.json.JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull } ?: emptyList()
+        val window = stringList("preDeathWindow")
+        val coverageMs = (root["preDeathCoverageMs"] as? JsonPrimitive)?.longOrNull
+            ?: windowCoverageMs(window, detectedAtMs)
         return DeathSnapshot(
             detectedAtMs = detectedAtMs,
             detectedUptimeS = root["detectedUptimeS"]?.jsonPrimitive?.longOrNull ?: 0L,
@@ -310,6 +398,12 @@ internal object DeathWitnessPlan {
                 ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull } ?: emptyList(),
             preRecoveryCapturedAtMs = (root["preRecoveryCapturedAtMs"] as? JsonPrimitive)?.longOrNull,
             preRecoveryLaunch = (root["preRecoveryLaunch"] as? JsonObject)?.let(::decodeLaunch),
+            power = DeathPowerWitness.decode(root["power"]),
+            adbHostHistory = stringList("adbHostHistory"),
+            preDeathWindow = window,
+            preDeathCoverageMs = coverageMs,
+            preDeathCoverageOk = (root["preDeathCoverageOk"] as? JsonPrimitive)?.contentOrNull?.toBooleanStrictOrNull()
+                ?: (coverageMs >= COVERAGE_REQUIRED_MS),
         )
     }
 
@@ -332,6 +426,9 @@ internal object DeathWitnessPlan {
         put("adbdCgroup", harvest.adbdCgroup?.let(::JsonPrimitive) ?: JsonNull)
         put("wifiRecLines", kotlinx.serialization.json.JsonArray(harvest.wifiRecLines.map(::JsonPrimitive)))
         put("launch", harvest.launch?.let(::encodeLaunch) ?: JsonNull)
+        put("windowLines", kotlinx.serialization.json.JsonArray(harvest.windowLines.map(::JsonPrimitive)))
+        put("adbHostLines", kotlinx.serialization.json.JsonArray(harvest.adbHostLines.map(::JsonPrimitive)))
+        put("powerLines", kotlinx.serialization.json.JsonArray(harvest.powerLines.map(::JsonPrimitive)))
     }
 
     private fun decodeHarvest(obj: JsonObject): DeathHarvest? {
@@ -347,6 +444,9 @@ internal object DeathWitnessPlan {
             adbdCgroup = obj["adbdCgroup"]?.jsonPrimitive?.contentOrNull,
             wifiRecLines = lines("wifiRecLines"),
             launch = (obj["launch"] as? JsonObject)?.let(::decodeLaunch),
+            windowLines = lines("windowLines"),
+            adbHostLines = lines("adbHostLines"),
+            powerLines = lines("powerLines"),
         )
     }
 
@@ -407,7 +507,7 @@ internal object DeathWitnessPlan {
             incoming.stagedAtMs?.takeIf { incoming.trigger == trigger },
             stored.stagedAtMs?.takeIf { stored.trigger == trigger },
         ).maxOrNull()
-        return incoming.copy(
+        return withWindow(incoming.copy(
             trigger = trigger,
             pendingHarvest = harvest == null && stored.pendingHarvest && incoming.pendingHarvest,
             harvest = harvest,
@@ -417,7 +517,10 @@ internal object DeathWitnessPlan {
             ),
             preRecoveryCapturedAtMs = stored.preRecoveryCapturedAtMs ?: incoming.preRecoveryCapturedAtMs,
             preRecoveryLaunch = stored.preRecoveryLaunch ?: incoming.preRecoveryLaunch,
-        )
+            // The state at death is whatever was read first; later copies cannot overwrite it.
+            power = stored.power ?: incoming.power,
+            adbHostHistory = DeathPowerWitness.mergeAdbHostHistory(stored.adbHostHistory, incoming.adbHostHistory),
+        ), mergeWindow(stored.preDeathWindow, incoming.preDeathWindow, incoming.detectedAtMs))
     }
 
     /**
@@ -435,25 +538,167 @@ internal object DeathWitnessPlan {
 
     // ---- Rolling pre-recovery logcat spool -------------------------------------
 
-    fun buildLogcatSpoolCommand(nowMs: Long): String {
-        val from = Instant.ofEpochMilli(nowMs - HARVEST_LOGCAT_BEFORE_MS)
-            .atZone(ZoneId.systemDefault()).format(LOGCAT_TIME_FORMAT)
+    /**
+     * One unfiltered `-v epoch` dump across main/system/events/crash. Item 7: the old grep filter and
+     * 24 KiB tail dropped exactly the neighbouring lines a death needs. [sinceMs] is the time of the
+     * previous successful sample (the store's [DeathWitnessStore.spoolSampledAtMs]); the dump
+     * starts 5 s before it (overlap, de-duplicated by the merge), never earlier than 5 minutes
+     * before now, and defaults to the 5 minutes when no previous sample exists.
+     */
+    fun buildLogcatSpoolCommand(nowMs: Long, sinceMs: Long? = null, zone: ZoneId = ZoneId.systemDefault()): String {
+        val floor = nowMs - HARVEST_LOGCAT_BEFORE_MS
+        val fromMs = sinceMs?.let { (it - 5_000L).coerceIn(floor, nowMs) } ?: floor
+        val from = Instant.ofEpochMilli(fromMs).atZone(zone).format(LOGCAT_TIME_FORMAT)
         return "set -o pipefail; timeout 5 logcat -b main -b system -b events -b crash -d -v epoch -T \"$from\" 2>/dev/null | " +
-            "{ grep -iE 'adbd|AdbDebuggingManager|shizuku|system_server|wifi|lmkd|am_kill|am_crash' || [ \"\$?\" -eq 1 ]; } | " +
-            "tail -c $SPOOL_MAX_BYTES"
+            "cut -c1-$LINE_MAX_CHARS | tail -c $SPOOL_FETCH_MAX_BYTES"
     }
 
-    /** Keep the bounded, deduplicated interval ending at the actual event time. */
-    fun mergeLogcatSpool(previous: List<String>, fresh: List<String>, throughMs: Long): List<String> {
+    /**
+     * Keep the bounded, deduplicated interval ending at the actual event time. The cap preserves
+     * time coverage (see [capByPriority]); the rolling spool passes [SPOOL_MAX_LINES] /
+     * [SPOOL_MAX_BYTES], the snapshot copy uses the smaller defaults.
+     */
+    fun mergeLogcatSpool(
+        previous: List<String>,
+        fresh: List<String>,
+        throughMs: Long,
+        maxLines: Int = SNAPSHOT_RECOVERY_MAX_LINES,
+        maxBytes: Int = SNAPSHOT_RECOVERY_MAX_BYTES,
+    ): List<String> {
         val window = (throughMs - HARVEST_LOGCAT_BEFORE_MS)..throughMs
-        val entries = (previous + fresh).distinct().mapNotNull { line ->
-            val stamp = EPOCH_STAMP.find(line) ?: return@mapNotNull null
-            val seconds = stamp.groupValues[1].toLong()
-            val millis = stamp.groupValues[2].toLong()
-            val atMs = seconds * 1_000 + millis
+        // Review D9: the spool is unfiltered logcat of all apps; redact keys / long tokens before
+        // anything is persisted (idempotent, so already-sanitized previous lines are unchanged).
+        val entries = SecretRedaction.sanitizeLogLines(previous + fresh).distinct().mapNotNull { line ->
+            val atMs = lineEpochMs(line) ?: return@mapNotNull null
             if (atMs in window) atMs to line else null
         }
-        return capLines(entries.sortedBy { it.first }.map { it.second }, SPOOL_MAX_LINES, SPOOL_MAX_BYTES)
+        return capByPriority(entries.sortedBy { it.first }.map { it.second }, maxLines, maxBytes)
+    }
+
+    // ---- Item 7: pre-death window with a coverage-preserving cap ------------------------------------
+
+    /** Epoch milliseconds of a `logcat -v epoch` line, or null for banner / unstamped lines. */
+    fun lineEpochMs(line: String): Long? {
+        val stamp = EPOCH_STAMP.find(line) ?: return null
+        return stamp.groupValues[1].toLong() * 1_000 + stamp.groupValues[2].toLong()
+    }
+
+    /**
+     * 0 = evidence about the processes / transport under suspicion (adbd, AdbDebuggingManager,
+     * Shizuku, kills, crashes, USB, charging); 1 = warnings and errors, wifi, system_server
+     * neighbours; 2 = everything else. Lower numbers are kept first by [capByPriority].
+     */
+    fun linePriority(line: String): Int = when {
+        PRIORITY_0.containsMatchIn(line) -> 0
+        PRIORITY_1.containsMatchIn(line) || LEVEL_WEF.containsMatchIn(line) -> 1
+        else -> 2
+    }
+
+    /**
+     * Byte / line cap that keeps TIME COVERAGE. [lines] must be in time order. The earliest and the
+     * latest line are always kept (even if that exceeds the byte bound by two clipped lines);
+     * remaining budget goes to priority 0, then 1, then 2; inside a tier that does not fit, lines
+     * are thinned at an even stride rather than tail-kept, so no stretch of time disappears. Output
+     * keeps the input order. Each line is clipped to [LINE_MAX_CHARS].
+     */
+    fun capByPriority(lines: List<String>, maxLines: Int, maxBytes: Int): List<String> {
+        if (lines.isEmpty()) return lines
+        val clipped = lines.map { if (it.length > LINE_MAX_CHARS) it.take(LINE_MAX_CHARS) else it }
+        val n = clipped.size
+        val costs = IntArray(n) { clipped[it].toByteArray(Charsets.UTF_8).size + 1 }
+        if (n <= maxLines && costs.sumOf { it.toLong() } <= maxBytes) return clipped
+        val keep = java.util.BitSet(n)
+        var bytes = 0L
+        var count = 0
+        fun take(i: Int) {
+            if (!keep.get(i)) {
+                keep.set(i)
+                bytes += costs[i]
+                count++
+            }
+        }
+        take(0)
+        take(n - 1)
+        val tiers = IntArray(n) { linePriority(clipped[it]) }
+        for (tier in 0..2) {
+            val candidates = (0 until n).filter { tiers[it] == tier && !keep.get(it) }
+            if (candidates.isEmpty()) continue
+            val roomLines = maxLines - count
+            val roomBytes = maxBytes - bytes
+            if (roomLines <= 0 || roomBytes <= 0) break
+            var step = maxOf(1, (candidates.size + roomLines - 1) / roomLines)
+            while (true) {
+                var sum = 0L
+                var picked = 0
+                var k = 0
+                while (k < candidates.size) {
+                    sum += costs[candidates[k]]
+                    picked++
+                    k += step
+                }
+                if (sum <= roomBytes && picked <= roomLines) {
+                    k = 0
+                    while (k < candidates.size) {
+                        take(candidates[k])
+                        k += step
+                    }
+                    break
+                }
+                if (step >= candidates.size) break
+                step += maxOf(1, step / 4)
+            }
+        }
+        return (0 until n).filter { keep.get(it) }.map { clipped[it] }
+    }
+
+    /**
+     * The pre-death window: lines of [previous] + [fresh] stamped inside
+     * [death - [WINDOW_BEFORE_MS], death + [WINDOW_AFTER_MS]], de-duplicated, time-ordered and
+     * priority-capped. Unstamped lines (logcat banners) are dropped.
+     */
+    fun mergeWindow(
+        previous: List<String>,
+        fresh: List<String>,
+        deathAtMs: Long,
+        maxLines: Int = WINDOW_MAX_LINES,
+        maxBytes: Int = WINDOW_MAX_BYTES,
+    ): List<String> {
+        val range = (deathAtMs - WINDOW_BEFORE_MS)..(deathAtMs + WINDOW_AFTER_MS)
+        // Review D9: window lines are persisted into exportable snapshots; redact first.
+        val entries = SecretRedaction.sanitizeLogLines(previous + fresh).distinct().mapNotNull { line ->
+            val atMs = lineEpochMs(line) ?: return@mapNotNull null
+            if (atMs in range) atMs to line else null
+        }
+        return capByPriority(entries.sortedBy { it.first }.map { it.second }, maxLines, maxBytes)
+    }
+
+    /**
+     * Pre-death time actually covered: newest stamped line at or before death minus the oldest
+     * stamped line. Conservative on purpose: a quiet log tail (nothing in the last seconds) shortens
+     * it, and a log that starts late says so. 0 with no stamped line.
+     */
+    fun windowCoverageMs(window: List<String>, deathAtMs: Long): Long {
+        val stamps = window.mapNotNull(::lineEpochMs)
+        if (stamps.isEmpty()) return 0L
+        val oldest = stamps.min()
+        val newestPre = stamps.filter { it <= deathAtMs }.maxOrNull() ?: return 0L
+        return (newestPre - oldest).coerceAtLeast(0L)
+    }
+
+    /**
+     * Post-recovery read of the window: one bounded on-device pass keeping the first 120 lines, the
+     * last 120 and up to 300 priority-0 lines in between (an awk filter, so the output stays small
+     * even when the buffers hold minutes of chatter). Lines after death + 5 s are dropped on-device.
+     */
+    fun buildWindowCommand(deathAtMs: Long, zone: ZoneId = ZoneId.systemDefault()): String {
+        val from = Instant.ofEpochMilli(deathAtMs - WINDOW_BEFORE_MS).atZone(zone).format(LOGCAT_TIME_FORMAT)
+        val hiMs = deathAtMs + WINDOW_AFTER_MS
+        val hi = "%d.%03d".format(hiMs / 1_000, hiMs % 1_000)
+        val program = "BEGIN{h=120} { t=\$1+0; if (t>hi) next; n++; if (n<=h) {print; next} " +
+            "if (p<300 && tolower(\$0) ~ pat) {print; p++} r[m%h]=\$0; m++ } " +
+            "END{ s=(m>h)?m-h:0; for(i=s;i<m;i++) print r[i%h] }"
+        return "timeout 6 logcat -b main -b system -b events -b crash -d -v epoch -T \"$from\" 2>/dev/null | " +
+            "cut -c1-300 | awk -v hi=$hi -v pat='$WINDOW_AWK_PATTERN' '$program'"
     }
 
     /**
@@ -502,7 +747,9 @@ internal object DeathWitnessPlan {
             "logcat -d -v threadtime -T \"$logcatFrom\" 2>/dev/null | " +
             "grep -iE 'adbd|AdbDebuggingManager|shizuku|wifi' | tail -n $HARVEST_LOGCAT_MAX_LINES | tail -c 24576; " +
             "echo $SECTION_IDENT; " +
-            "sp=\$(pidof shizuku_server 2>/dev/null | cut -d' ' -f1); " +
+            // Item 5 alignment: class-identity + name enumeration, first (lowest) pid.
+            "\n${ShizukuServerForms.SERVER_PIDS_FUNCTION}\n" +
+            "sp=\$(${ShizukuServerForms.SERVER_PIDS_FN} | head -n 1); " +
             "case \"\$sp\" in ''|0|*[!0-9]*) sp=;; esac; " +
             "st=; sc=; if [ -n \"\$sp\" ]; then " +
             "st=\$(sed -n 's/^.*) //p' \"/proc/\$sp/stat\" 2>/dev/null | awk '{print \$20}'); " +
@@ -517,6 +764,10 @@ internal object DeathWitnessPlan {
             "echo \"srv=\$sp:\$st cg=\$sc\"; echo \"adbd=\$ap:\$at cg=\$ac\"; " +
             "echo $SECTION_WIFI; " +
             "dumpsys wifi 2>/dev/null | grep 'rec\\[' | tail -n 400 | tail -c 16384; " +
+            // Item 7: unfiltered pre-death window, adb host history, post-death power / USB lines.
+            "echo $SECTION_WINDOW; " + buildWindowCommand(deathAtMs) + "; " +
+            "echo $SECTION_ADBHOST; " + DeathPowerWitness.buildAdbHostHistoryCommand(deathAtMs) + "; " +
+            "echo $SECTION_POWER; " + DeathPowerWitness.buildPowerLinesCommand() + "; " +
             buildLaunchEvidenceCommand()
     }
 
@@ -532,14 +783,17 @@ internal object DeathWitnessPlan {
         for (raw in output.lineSequence()) {
             val line = raw.trimEnd()
             when (line.trim()) {
-                SECTION_LOGCAT, SECTION_IDENT, SECTION_WIFI, SECTION_LAUNCH -> {
+                SECTION_LOGCAT, SECTION_IDENT, SECTION_WIFI, SECTION_LAUNCH,
+                SECTION_WINDOW, SECTION_ADBHOST, SECTION_POWER -> {
                     current = sections.getOrPut(line.trim()) { mutableListOf() }
                 }
                 else -> current?.add(line)
             }
         }
         if (sections.keys.none { it == SECTION_IDENT }) return null
-        val logcat = capLines(sections[SECTION_LOGCAT] ?: emptyList(), HARVEST_LOGCAT_MAX_LINES, HARVEST_LOGCAT_MAX_BYTES)
+        // Review D9: harvest logcat lines are persisted too; redact before capping.
+        val logcat = capLines(SecretRedaction.sanitizeLogLines(sections[SECTION_LOGCAT] ?: emptyList()),
+            HARVEST_LOGCAT_MAX_LINES, HARVEST_LOGCAT_MAX_BYTES)
         var server: WitnessObs<WitnessProcess> = WitnessObs.Unobserved
         var adbd: WitnessObs<WitnessProcess> = WitnessObs.Unobserved
         var serverCgroup: String? = null
@@ -572,6 +826,11 @@ internal object DeathWitnessPlan {
             adbdCgroup = adbdCgroup,
             wifiRecLines = wifi,
             launch = sections[SECTION_LAUNCH]?.asSequence()?.let(::parseLaunchLines),
+            windowLines = mergeWindow(emptyList(), sections[SECTION_WINDOW] ?: emptyList(), deathAtMs),
+            adbHostLines = sections[SECTION_ADBHOST]?.let {
+                DeathPowerWitness.parseAdbHostHistory(it.joinToString("\n"), origin = "post-")
+            } ?: emptyList(),
+            powerLines = DeathPowerWitness.sanitizePowerLines(sections[SECTION_POWER] ?: emptyList()),
         )
     }
 
@@ -691,6 +950,16 @@ internal object DeathWitnessPlan {
     private val LINE_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ISO_OFFSET_DATE_TIME
     private val LOGCAT_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss.SSS")
     private val REC_STAMP_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss")
+    private const val WINDOW_AWK_PATTERN =
+        "adbd|adbdebugging|shizuku|rikka|am_kill|am_proc_died|am_crash|lmkd|libprocessgroup|killprocessgroup|sending signal|fatal|anr in|usb|charg|batteryservice"
+    private val PRIORITY_0 = Regex(
+        "adbd|AdbDebuggingManager|AdbService|shizuku|rikka\\.|am_kill|am_proc_died|am_crash|am_anr|lmkd|" +
+            "libprocessgroup|killProcessGroup|Sending signal|FATAL EXCEPTION|ANR in|UsbDeviceManager|UsbPort|" +
+            "BatteryService|charging|USB_STATE",
+        RegexOption.IGNORE_CASE,
+    )
+    private val PRIORITY_1 = Regex("wifi|ConnectivityService|netd|system_server|init:|Zygote|closepaw|am_", RegexOption.IGNORE_CASE)
+    private val LEVEL_WEF = Regex("""^\s*\d+\.\d{3}\s+\d+\s+\d+\s+[WEFA]\s""")
     private val EPOCH_STAMP = Regex("""^\s*(\d{9,11})\.(\d{3})\s""")
     private val REC_STAMP_REGEX = Regex("""\d{2}-\d{2} \d{2}:\d{2}:\d{2}""")
 }

@@ -15,6 +15,8 @@ internal class DeathWitnessStore(context: Context) {
     private val dir = File(context.filesDir, DIR_NAME).apply { mkdirs() }
     private val eventsFile = File(dir, EVENTS_NAME)
     private val logcatSpoolFile = File(dir, "logcat-spool.txt")
+    private val spoolSampledAtFile = File(dir, "logcat-spool.at")
+    private val adbHostFile = File(dir, "adb-host-history.txt")
 
     @Synchronized
     fun readLogcatSpool(): List<String> = try {
@@ -27,9 +29,51 @@ internal class DeathWitnessStore(context: Context) {
     @Synchronized
     fun appendLogcatSpool(output: String, nowMs: Long): List<String> {
         val previous = readLogcatSpool()
-        val merged = DeathWitnessPlan.mergeLogcatSpool(previous, output.lines(), nowMs)
+        val merged = DeathWitnessPlan.mergeLogcatSpool(
+            previous, output.lines(), nowMs,
+            maxLines = DeathWitnessPlan.SPOOL_MAX_LINES,
+            maxBytes = DeathWitnessPlan.SPOOL_MAX_BYTES,
+        )
         if (merged != previous) {
             writeAtomically(logcatSpoolFile, merged.joinToString("\n"))
+        }
+        // Item 7: the next pass dumps from here, so a slow tick leaves no gap in the spool.
+        try {
+            writeAtomically(spoolSampledAtFile, nowMs.toString())
+        } catch (e: Exception) {
+            Log.w(TAG, "Death witness spool marker write failed: ${e.javaClass.simpleName}")
+        }
+        return merged
+    }
+
+    /** Wall-clock time of the last successful spool sample, or null (first pass / unreadable). */
+    @Synchronized
+    fun spoolSampledAtMs(): Long? = try {
+        spoolSampledAtFile.takeIf { it.isFile }?.readText()?.trim()?.toLongOrNull()
+    } catch (e: Exception) {
+        null
+    }
+
+    /** The rolling, sanitized adb host history (no key material; see [DeathPowerWitness]). */
+    @Synchronized
+    fun readAdbHostHistory(): List<String> = try {
+        adbHostFile.takeIf { it.isFile }?.readLines()?.filter { it.isNotBlank() } ?: emptyList()
+    } catch (e: Exception) {
+        Log.w(TAG, "Death witness adb host history read failed: ${e.javaClass.simpleName}")
+        emptyList()
+    }
+
+    /** Merges already-sanitized [fresh] lines into the rolling history; returns the merged list. */
+    @Synchronized
+    fun appendAdbHostHistory(fresh: List<String>): List<String> {
+        val previous = readAdbHostHistory()
+        val merged = DeathPowerWitness.mergeAdbHostHistory(previous, fresh)
+        if (merged != previous) {
+            try {
+                writeAtomically(adbHostFile, merged.joinToString("\n"))
+            } catch (e: Exception) {
+                Log.w(TAG, "Death witness adb host history write failed: ${e.javaClass.simpleName}")
+            }
         }
         return merged
     }

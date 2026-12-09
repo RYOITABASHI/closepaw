@@ -234,6 +234,11 @@ object RpcResidency {
                 Instant.ofEpochMilli(it).toString()
             })
             fields["heal_restarts_24h"] = JsonPrimitive(heal.restarts24h)
+            // Item 1: co-death dispatches are counted apart from the F2 budget above.
+            fields["heal_codeath_restarts_24h"] = JsonPrimitive(heal.coDeathRestarts24h)
+            fields["heal_death_class"] = JsonPrimitive(heal.lastDeathClass)
+            // Item 6: whether the running server still shares adbd's cgroup (separate / blocked / ...).
+            fields["server_cgroup"] = JsonPrimitive(heal.serverCgroup)
         }
         return fields
     }

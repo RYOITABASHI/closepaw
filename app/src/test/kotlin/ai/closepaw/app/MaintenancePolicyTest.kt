@@ -491,7 +491,11 @@ class MaintenancePolicyTest {
         assertEquals(false, script.contains("§"))
         assertEquals(false, script.contains("kill"))
         assertEquals(false, script.contains("am force-stop"))
-        assertEquals(false, script.contains("app_process"))
+        // Item 5: the script now contains "app_process" as a count pattern (cp_server_pids), so
+        // "never starts a server" is asserted on the start form's own markers instead.
+        assertEquals(false, script.contains("/system/bin/app_process -"))
+        assertEquals(false, script.contains("CLASSPATH="))
+        assertEquals(false, script.contains(ShizukuServerForms.NICE_NAME_ARG))
         assertEquals(false, script.contains(ShizukuHealPlan.START_LOCK_FILE))
         assertEquals(false, Regex("&\\s*;").containsMatchIn(script))
         assertEquals(true, script.startsWith("{ flock -n 9 || exit 0;"))
@@ -505,7 +509,10 @@ class MaintenancePolicyTest {
     @Test fun watchdogLaunchIsSingleInstanceAndDetached() {
         val cmd = HealWatchdogPlan.launchCommand("sleep 1")
         assertEquals(true, cmd.contains("if matches ${HealWatchdogPlan.NAME}; then echo"))
-        assertEquals(true, cmd.contains("if matches closepaw-heal-watchdog-v1 || matches closepaw-heal-watchdog-v2; then"))
+        // Item 5: v3 (name-only counter) is replaced like v1/v2.
+        assertEquals(true, cmd.contains(
+            "if matches closepaw-heal-watchdog-v1 || matches closepaw-heal-watchdog-v2 || matches closepaw-heal-watchdog-v3; then",
+        ))
         assertEquals(true, cmd.contains("kill -TERM"))
         assertEquals(true, cmd.contains("timeout 21 sh -c 'flock 9'"))
         assertEquals(true, cmd.contains("( nohup setsid sh -c 'sleep 1' ${HealWatchdogPlan.NAME}"))
@@ -641,6 +648,49 @@ class MaintenancePolicyTest {
         assertEquals(alive.server, afterPartial.server)
         assertEquals(WitnessObs.Absent, afterPartial.watchdog)
         assertEquals(listOf("watchdog"), partialTransitions.map { it.field })
+    }
+
+    /** Review D6: an unobserved-server pass never advances the stored adbd past a Seen server. */
+    @Test fun witnessMergeHoldsAdbdWhileTheSeenServerIsUnobserved() {
+        val t0 = 1_796_089_515_000L
+        val oldAdbd = WitnessProcess(29968, 100_000)
+        val newAdbd = WitnessProcess(30111, 400_000)
+        val server = WitnessProcess(32085, 111_000, "S", "0::/system/uid_0/pid_29968")
+        val alive = WitnessObservation(
+            WitnessObs.Seen(server), WitnessObs.Absent, WitnessObs.Seen(29968), WitnessObs.Seen(oldAdbd),
+        )
+        val (established, _) = IdentityWitnessPlan.merge(WitnessRecord(), alive, t0)
+        assertEquals(WitnessObs.Seen(oldAdbd), established.adbdIdentity)
+
+        // srv=? but a new adbd: both adbd fields are held, with no adbd transition.
+        val blindServer = WitnessObservation(
+            WitnessObs.Unobserved, WitnessObs.Absent, WitnessObs.Seen(30111), WitnessObs.Seen(newAdbd),
+        )
+        val (held, heldTransitions) = IdentityWitnessPlan.merge(established, blindServer, t0 + 30_000)
+        assertEquals(WitnessObs.Seen(oldAdbd), held.adbdIdentity)
+        assertEquals(WitnessObs.Seen(29968), held.adbd)
+        assertEquals(WitnessObs.Seen(server), held.server)
+        assertFalse(heldTransitions.any { it.field == "adbd" })
+
+        // The next pass sees the death: classification (McpMaintenance uses the stored record's
+        // adbdIdentity as "before") still compares against the pre-death adbd → CO_DEATH.
+        val died = blindServer.copy(server = WitnessObs.Absent)
+        val before = (held.adbdIdentity as WitnessObs.Seen<WitnessProcess>).value
+        fun classify(adbdBefore: WitnessProcess) = CoDeathPolicy.classify(
+            CoDeathInput(server, adbdBefore, died.adbdIdentity, null, 4_010_000, t0 + 60_000, 4_020_000),
+        )
+        assertEquals(ShizukuDeathClass.CO_DEATH, classify(before).deathClass)
+        // What the pre-fix merge would have produced: the post-death adbd as "before" → ORDINARY.
+        assertEquals(ShizukuDeathClass.ORDINARY, classify(newAdbd).deathClass)
+        val (afterDeath, deathTransitions) = IdentityWitnessPlan.merge(held, died, t0 + 60_000)
+        assertEquals(WitnessObs.Seen(newAdbd), afterDeath.adbdIdentity)
+        assertTrue(deathTransitions.any { it.field == "adbd" })
+
+        // With no stored Seen server there is nothing to protect: adbd advances as before.
+        val (noServer, _) = IdentityWitnessPlan.merge(
+            established.copy(server = WitnessObs.Absent), blindServer, t0 + 90_000,
+        )
+        assertEquals(WitnessObs.Seen(newAdbd), noServer.adbdIdentity)
     }
 
     @Test fun witnessRecordRoundTripsThroughJson() {
