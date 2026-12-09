@@ -99,10 +99,22 @@ internal enum class ShizukuHealPlan {
         internal const val MAX_PING_AGE_MS = 2_000L
         const val HEAL_ABORT_MARKER = "HEAL_ABORT_IDENTITY"
 
+        /**
+         * Item 5: every count form starts with this prelude. It defines
+         * [ShizukuServerForms.SERVER_PIDS_FN] (servers by name AND by class identity, so an unnamed
+         * server is counted) and `cp_enum_ok`, which is false only when `pidof` itself failed
+         * (exit > 1) — the old "pidof answered neither found nor not-found" UNKNOWN case.
+         */
+        val COUNT_PRELUDE: String = ShizukuServerForms.SERVER_PIDS_FUNCTION + "\n" +
+            "cp_enum_ok() { pidof ${ShizukuServerForms.NICE_NAME} >/dev/null 2>&1; [ \"\$?\" -le 1 ]; }"
+
         // Strip through the last ") " so spaces and parentheses in comm do not shift starttime.
-        const val IDENTITY_PROBE_COMMAND: String =
-            "pid=\$(pidof shizuku_server 2>/dev/null); " +
-                "case \"\$?:\$pid\" in 1:) echo ABSENT; exit 0;; 0:*) ;; *) echo UNKNOWN; exit 0;; esac; " +
+        // Item 5: counts named and unnamed servers; more than one server is UNKNOWN as before.
+        val IDENTITY_PROBE_COMMAND: String =
+            "$COUNT_PRELUDE\n" +
+                "cp_enum_ok || { echo UNKNOWN; exit 0; }; " +
+                "pid=\$(${ShizukuServerForms.SERVER_PIDS_FN}); " +
+                "case \"\$pid\" in '') echo ABSENT; exit 0;; esac; " +
                 "case \"\$pid\" in ''|0|*[!0-9]*) echo UNKNOWN; exit 0;; esac; " +
                 "ticks=\$(sed -n 's/^.*) //p' \"/proc/\$pid/stat\" 2>/dev/null | awk '{print \$20}'); " +
                 "case \"\$ticks\" in ''|*[!0-9]*) echo UNKNOWN;; *) echo \"\$pid \$ticks\";; esac"
@@ -187,8 +199,8 @@ internal enum class ShizukuHealPlan {
             umask 077
             {
               CLASSPATH="§cp/base.apk" /system/bin/app_process -Djava.class.path="§cp/base.apk" \
-                -Dshizuku.library.path="§lib" /system/bin --nice-name=shizuku_server \
-                rikka.shizuku.server.ShizukuService </dev/null >/dev/null &
+                -Dshizuku.library.path="§lib" /system/bin ${ShizukuServerForms.NICE_NAME_ARG} \
+                ${ShizukuServerForms.ENTRY_CLASS} </dev/null >/dev/null &
               child=§!
               printf '%s %s\n' "§attempt" "§child" > "$START_STATUS_FILE"
               wait "§child"
@@ -204,7 +216,7 @@ internal enum class ShizukuHealPlan {
          * only one allowed to start a server, and re-checks that none exists after taking it.
          * Released automatically when the holder exits.
          */
-        const val START_LOCK_FILE = "/data/local/tmp/closepaw-shizuku-start.lock"
+        const val START_LOCK_FILE = ShizukuServerForms.START_LOCK_FILE
 
         /** toybox flock has no -w: poll -n for up to 10 s. Sets lk=1 when fd 8 is locked. */
         const val ACQUIRE_START_LOCK: String =
@@ -215,6 +227,9 @@ internal enum class ShizukuHealPlan {
          * Re-validates on the device, under the shared start lock, that no server exists, starts
          * one, and reports what happened. Success is judged by a live server pid (and later the
          * binder), never by an exit code. A live server is never killed.
+         * Item 5: the inventory also counts unnamed servers (row tagged [ShizukuInventory.UNNAMED_TAG]),
+         * so one blocks a second start; an unnamed survivor is never this start's server (it passes
+         * [ShizukuServerForms.NICE_NAME_ARG]) and aborts.
          */
         fun buildHealCommand(authority: String, permitToken: String): String = """
             {
@@ -265,6 +280,7 @@ internal enum class ShizukuHealPlan {
               current=§(
                 ${ShizukuInventory.PROBE_COMMAND}
               )
+              nl=§(printf '\nx'); nl=§{nl%x}
               case "§current" in
                 ABSENT)
                   if logcat -b crash -d -T "§t0" 2>/dev/null | grep -qE '$TERMINAL_LINK_SIGNATURE'; then
@@ -272,8 +288,7 @@ internal enum class ShizukuHealPlan {
                   else
                     echo $DIED_MARKER
                   fi;;
-                *'
-            '*|UNKNOWN) printf '%s\n' "$HEAL_ABORT_MARKER" "§current";;
+                *"§nl"*|*' ${ShizukuInventory.UNNAMED_TAG}'|UNKNOWN) printf '%s\n' "$HEAL_ABORT_MARKER" "§current";;
                 *)
                   if read -r seen_attempt seen_pid < "$START_STATUS_FILE" &&
                     [ "§seen_attempt" = "§attempt" ] && [ "§seen_pid" = "§{current%% *}" ]; then
@@ -402,6 +417,10 @@ internal enum class SelfRestartDecision(val code: String) {
     SKIP_INTERVAL("interval"),
     SKIP_INCIDENT_BUDGET("incident_budget"),
     SKIP_BUDGET("budget"),
+    /** Item 1: a co-death incident used its [CoDeathPolicy.MAX_PER_ADBD_EPOCH] restarts. */
+    SKIP_CODEATH_EPOCH_BUDGET("codeath_epoch_budget"),
+    /** Review D7: co-death restarts in the last 24 h reached [CoDeathPolicy.MAX_CODEATH_PER_DAY]. */
+    SKIP_CODEATH_BUDGET("codeath_budget"),
 }
 
 /**
@@ -475,6 +494,15 @@ internal object SelfRestartPlan {
     /**
      * Persist wall-clock dispatch times across process death. Future entries also count as recent
      * so a backward clock jump cannot loosen either dispatch guard.
+     *
+     * Item 1: for a [ShizukuDeathClass.CO_DEATH] incident the F2 gates (incident attempts, 6/24h
+     * backstop) are replaced by the per-adbd-epoch cap ([coDeathEpochDispatches] = co-death
+     * dispatches already charged to the death's epoch); the other gates, including the spacing,
+     * are unchanged. ORDINARY and UNKNOWN (the default) keep the pre-item-1 rules.
+     *
+     * Review D7: co-deaths also have their own 24 h backstop, [CoDeathPolicy.MAX_CODEATH_PER_DAY],
+     * against [coDeathRecent24h] = co-death dispatches recorded in the co-death history within the
+     * last 24 h (the caller counts them; the F2 history is never consulted or charged for it).
      */
     fun decide(
         activeRuns: Int,
@@ -483,11 +511,24 @@ internal object SelfRestartPlan {
         nowWallMs: Long,
         historyWallMs: List<Long>,
         incident: SelfRestartIncident?,
+        deathClass: ShizukuDeathClass = ShizukuDeathClass.UNKNOWN,
+        coDeathEpochDispatches: Int = 0,
+        coDeathRecent24h: Int = 0,
     ): SelfRestartDecision = when {
         activeRuns > 0 -> SelfRestartDecision.SKIP_ACTIVE_RUNS
         vdBusy -> SelfRestartDecision.SKIP_VD_BUSY
         incident?.lastDispatchWallMs?.let { nowWallMs - it < MIN_INTERVAL_MS } == true ->
             SelfRestartDecision.SKIP_INTERVAL
+        deathClass == ShizukuDeathClass.CO_DEATH ->
+            if (coDeathEpochDispatches >= CoDeathPolicy.MAX_PER_ADBD_EPOCH) {
+                SelfRestartDecision.SKIP_CODEATH_EPOCH_BUDGET
+            } else if (coDeathRecent24h >= CoDeathPolicy.MAX_CODEATH_PER_DAY) {
+                SelfRestartDecision.SKIP_CODEATH_BUDGET
+            } else if (!adbConnected) {
+                SelfRestartDecision.SKIP_ADB
+            } else {
+                SelfRestartDecision.DISPATCH
+            }
         (incident?.attempts ?: 0) >= MAX_PER_INCIDENT -> SelfRestartDecision.SKIP_INCIDENT_BUDGET
         recentHistory(historyWallMs, nowWallMs).size >= MAX_PER_DAY -> SelfRestartDecision.SKIP_BUDGET
         !adbConnected -> SelfRestartDecision.SKIP_ADB
@@ -572,11 +613,17 @@ internal object ExternalSelfRestartPlan {
         nowWallMs: Long,
         historyWallMs: List<Long>,
         incident: SelfRestartIncident?,
+        deathClass: ShizukuDeathClass = ShizukuDeathClass.UNKNOWN,
+        coDeathEpochDispatches: Int = 0,
+        coDeathRecent24h: Int = 0,
     ): String = when {
         binderAlive -> NOT_NEEDED
         healInFlight -> HEAL_IN_FLIGHT
         // The watchdog runs its own shell, so ClosePaw's adb channel is not required here.
-        else -> when (val d = SelfRestartPlan.decide(activeRuns, vdBusy, true, nowWallMs, historyWallMs, incident)) {
+        else -> when (val d = SelfRestartPlan.decide(
+            activeRuns, vdBusy, true, nowWallMs, historyWallMs, incident, deathClass, coDeathEpochDispatches,
+            coDeathRecent24h,
+        )) {
             SelfRestartDecision.DISPATCH -> GO
             else -> d.code
         }
@@ -609,9 +656,15 @@ internal enum class WatchdogEnsureAction { NONE, DEPLOY, DEGRADED_ABSENT, DEGRAD
  * One instance runs at a time under the watchdog residency lock.
  */
 internal object HealWatchdogPlan {
-    const val NAME = "closepaw-heal-watchdog-v3"
+    /**
+     * Item 5 (2026-12-09): v4 counts servers by name AND class identity
+     * ([ShizukuServerForms.SERVER_PIDS_FN]); the provider content-call contract is unchanged.
+     */
+    const val NAME = "closepaw-heal-watchdog-v4"
     private const val LEGACY_NAME = "closepaw-heal-watchdog-v1"
     private const val FORMER_WRITER_NAME = "closepaw-heal-watchdog-v2"
+    /** The name-only counting watchdog (blind to unnamed servers); replaced like v1/v2. */
+    internal const val FORMER_NAME_ONLY_COUNTER = "closepaw-heal-watchdog-v3"
     /** A persisting degraded residency state is re-recorded at most this often. */
     const val DEGRADED_RECORD_INTERVAL_MS = 10 * 60_000L
     const val START_METHOD = "authorizeShizukuStart"
@@ -668,7 +721,11 @@ internal object HealWatchdogPlan {
 
     const val ABSENT_MARKER = "WATCHDOG_ABSENT"
 
-    /** Read-only residency probe: the same pid-file + cmdline check [launchCommand] performs. */
+    /**
+     * Read-only residency probe: the same pid-file + cmdline check [launchCommand] performs.
+     * A former instance (v1/v2/[FORMER_NAME_ONLY_COUNTER]) is reported absent, so the ensure
+     * deploys and [launchCommand] replaces it.
+     */
     fun probeCommand(): String = """
         matches() {
           case "§p" in ''|0|*[!0-9]*) return 1;; esac;
@@ -724,10 +781,11 @@ internal object HealWatchdogPlan {
         return """
             {
             flock -n 9 || exit 0;
+            ${oneLine(ShizukuServerForms.SERVER_PIDS_FUNCTION)}
             PIDF=$PID_FILE; LOG=$LOG_FILE; echo §§ > "§PIDF";
             trim() { if [ "§(wc -c < "§LOG")" -gt 65536 ]; then tail -c 32768 "§LOG" > "§LOG.t" && mv "§LOG.t" "§LOG"; fi; };
             log() { echo "§(date +%s) watchdog_pid=§§ §*" >> "§LOG"; trim; };
-            witness() { we=§(date +%s); wup=§(cut -d' ' -f1 /proc/uptime); wup=§{wup%%.*}; sp=§(pidof shizuku_server 2>/dev/null | cut -d' ' -f1); st=; if [ -n "§sp" ]; then st=§(sed -n 's/^.*) //p' "/proc/§sp/stat" 2>/dev/null | awk '{print §20}'); fi; ap=§(pidof adbd 2>/dev/null | cut -d' ' -f1); echo "W §we §{wup:-0} §{sp:-0}:§{st:-0} §{ap:-0} §§" >> "§LOG"; trim; };
+            witness() { we=§(date +%s); wup=§(cut -d' ' -f1 /proc/uptime); wup=§{wup%%.*}; sp=§(${ShizukuServerForms.SERVER_PIDS_FN} | head -n 1); st=; if [ -n "§sp" ]; then st=§(sed -n 's/^.*) //p' "/proc/§sp/stat" 2>/dev/null | awk '{print §20}'); fi; ap=§(pidof adbd 2>/dev/null | cut -d' ' -f1); echo "W §we §{wup:-0} §{sp:-0}:§{st:-0} §{ap:-0} §§" >> "§LOG"; trim; };
             ask() {
               r=§(timeout 5 content call --uri content://$authority --method $METHOD 2>&1) || r=;
               decision=§(echo "§r" | grep -o '$DECISION_KEY=[a-z_]*' | head -n 1);
@@ -736,7 +794,7 @@ internal object HealWatchdogPlan {
             log "start"; absent_since=; n=0; w=0;
             while :; do
               read -r uptime idle < /proc/uptime; now=§{uptime%%.*};
-              if pidof shizuku_server >/dev/null 2>&1; then absent_since=;
+              if [ -n "§(${ShizukuServerForms.SERVER_PIDS_FN})" ]; then absent_since=;
               elif [ -n "§now" ]; then
                 absent_since=§{absent_since:-§now};
                 if [ "§((now-absent_since))" -ge $ABSENT_GRACE_S ]; then
@@ -751,6 +809,18 @@ internal object HealWatchdogPlan {
         """.trimIndent().replace("\n", " ").replace("§", "$")
     }
 
+    /**
+     * Joins a multi-line shell definition (no heredocs, no quoted newlines) into one line for the
+     * flattened watchdog script: a line gets a `;` unless it already ends a compound opener
+     * (`{`, `do`, `then`, `else`), a pipe/list operator or a `;`.
+     */
+    internal fun oneLine(definition: String): String =
+        definition.lines().map(String::trim).filter(String::isNotEmpty).joinToString(" ") { line ->
+            val open = line.endsWith("{") || line.endsWith("|") || line.endsWith("&&") || line.endsWith(";") ||
+                Regex("(^|\\s)(do|then|else)$").containsMatchIn(line)
+            if (open) line else "$line;"
+        }
+
     /** Replaces the pre-authorization watchdog, then verifies the PID published under fd 9. */
     fun launchCommand(script: String): String = """
         matches() {
@@ -759,7 +829,7 @@ internal object HealWatchdogPlan {
         };
         p=§(cat $PID_FILE 2>/dev/null);
         if matches $NAME; then echo "$RUNNING_MARKER §p"; exit 0; fi;
-        if matches $LEGACY_NAME || matches $FORMER_WRITER_NAME; then
+        if matches $LEGACY_NAME || matches $FORMER_WRITER_NAME || matches $FORMER_NAME_ONLY_COUNTER; then
           kill -TERM "§p" || exit 1
           # A sleeping child of the former watchdog can still hold fd 9 after TERM.
           timeout 21 sh -c 'flock 9' 9>>$INSTANCE_LOCK_FILE || exit 1
@@ -850,8 +920,17 @@ internal object IdentityWitnessPlan {
     /**
      * A failed inspection or a list of candidates is unknown. Re-read start ticks
      * after reading cgroup to avoid combining data across a recycled PID.
+     * Item 5: `srv=` counts by name AND class identity, so an unnamed server is witnessed;
+     * the field grammar is unchanged.
      */
     val PROBE_COMMAND: String = """
+        ${ShizukuHealPlan.COUNT_PRELUDE}
+        server_sample() {
+          cp_enum_ok || { echo '?'; return; };
+          p=§(${ShizukuServerForms.SERVER_PIDS_FN});
+          [ -n "§p" ] || return;
+          sample "§p";
+        }
         by_name() {
           p=§(pidof "§1" 2>/dev/null); rc=§?;
           case "§rc:§p" in 1:) return;; 0:*) ;; *) echo '?'; return;; esac;
@@ -874,11 +953,11 @@ internal object IdentityWitnessPlan {
           [ -d "/proc/§p" ] || return;
           name=§(tr '\000' '\n' 2>/dev/null < "/proc/§p/cmdline" | tail -n 1);
           case "§name" in
-            "${HealWatchdogPlan.NAME}") sample "§p";;
+            "${HealWatchdogPlan.NAME}"|"${HealWatchdogPlan.FORMER_NAME_ONLY_COUNTER}") sample "§p";;
             '') echo '?';;
           esac;
         }
-        echo "$PROBE_MARKER srv=§(by_name shizuku_server) wd=§(watchdog_sample) adbd=§(by_name adbd) system=§(by_name system_server)"
+        echo "$PROBE_MARKER srv=§(server_sample) wd=§(watchdog_sample) adbd=§(by_name adbd) system=§(by_name system_server)"
     """.trimIndent().replace("§", "$")
 
     /** Parses one probe output; null when the marker line is missing or malformed. */
@@ -953,10 +1032,19 @@ internal object IdentityWitnessPlan {
         }
         val server = foldProcess(FIELD_SERVER, record.server, observation.server)
         val watchdog = foldProcess(FIELD_WATCHDOG, record.watchdog, observation.watchdog)
-        val adbdIdentity = foldProcess(FIELD_ADBD, record.adbdIdentity, observation.adbdIdentity)
-        val adbd = if (observation.adbdIdentity is WitnessObs.Unobserved) {
-            fold(FIELD_ADBD, record.adbd, observation.adbd)
-        } else observation.adbd
+        // Review D6: while the stored server is Seen but this pass could not observe the server,
+        // a server death may already have happened unseen. Advancing adbd now would make the later
+        // death classification compare against the post-death adbd (cgroup link lost, adbd looks
+        // unchanged → misclassified ORDINARY). Hold both adbd fields (and their transition) until
+        // a pass observes the server again.
+        val holdAdbd = observation.server is WitnessObs.Unobserved && record.server is WitnessObs.Seen
+        val adbdIdentity = if (holdAdbd) record.adbdIdentity
+        else foldProcess(FIELD_ADBD, record.adbdIdentity, observation.adbdIdentity)
+        val adbd = when {
+            holdAdbd -> record.adbd
+            observation.adbdIdentity is WitnessObs.Unobserved -> fold(FIELD_ADBD, record.adbd, observation.adbd)
+            else -> observation.adbd
+        }
         val merged = WitnessRecord(
             server = server,
             watchdog = watchdog,

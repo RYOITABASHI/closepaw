@@ -8,11 +8,20 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 
-/** Typed arguments and responses shared by the authenticated device-operation entry point. */
+/**
+ * Typed arguments and responses shared by the authenticated device-operation entry point.
+ * Wire statuses are unchanged in shape: refusals stay `REFUSED_<REASON>` (new: REFUSED_OWNER_GONE).
+ * [duplicateLive] is forwarded to [CoordinatorJournal.submit]: it must be cheap, non-blocking and
+ * must not touch the journal (it runs under the journal lock). The two-argument form keeps legacy behaviour.
+ */
 internal class CoordinatorOperationTools(
     private val journal: CoordinatorJournal,
+    private val duplicateLive: () -> Boolean,
     private val wakeCoordinator: () -> Unit,
 ) {
+    /** Legacy form: an earlier DUPLICATE is always treated as still binding. */
+    constructor(journal: CoordinatorJournal, wakeCoordinator: () -> Unit) : this(journal, { true }, wakeCoordinator)
+
     fun call(name: String, args: JsonObject): JsonObject {
         val id = stringArg(args, "operation_id")?.takeIf(CoordinatorJournal::validId)
             ?: invalid("operation_id must be op- followed by 20 hex digits")
@@ -31,7 +40,7 @@ internal class CoordinatorOperationTools(
                     if (existing.record == null) invalid("Unknown coordinator operation")
                     existing.copy(refusal = CoordinatorRefusal.CONFLICT)
                 } else {
-                    journal.submit(id, expected, kind).also {
+                    journal.submit(id, expected, kind, duplicateLive).also {
                         if (it.refusal == null && it.record?.state == CoordinatorOperationState.ACCEPTED) {
                             wakeCoordinator()
                         }

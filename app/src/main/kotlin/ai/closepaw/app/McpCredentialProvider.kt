@@ -23,7 +23,7 @@ import android.util.Log
  * Shizuku server transacts as uid 2000); on-device wireless-adb clients (e.g. LADB, Termux adb to
  * localhost) once paired. Root (app id 0) and shell in every Android user
  * (uid % 100000 == 2000) are also admitted by [McpCredentialPolicy.isTrustedCaller]. [call]
- * (start authorisation / selfRestart) is reachable by the same set.
+ * (start authorisation / selfRestart / read-only binderState) is reachable by the same set.
  */
 class McpCredentialProvider : ContentProvider() {
     override fun onCreate(): Boolean = true
@@ -76,6 +76,18 @@ class McpCredentialProvider : ContentProvider() {
                 Binder.restoreCallingIdentity(identity)
             }
             return Bundle().apply { putString(HealWatchdogPlan.DECISION_KEY, decision) }
+        }
+        if (method == BinderReacceptPlan.STATE_METHOD) {
+            // Read-only: the atomic recovery sequence polls this to verify a binder re-accept.
+            val identity = Binder.clearCallingIdentity()
+            val state = try {
+                McpMaintenance.active?.binderStateForShell() ?: "maintenance_inactive"
+            } catch (e: Exception) {
+                "error(${e.javaClass.simpleName})"
+            } finally {
+                Binder.restoreCallingIdentity(identity)
+            }
+            return Bundle().apply { putString(BinderReacceptPlan.STATE_KEY, state) }
         }
         if (method != HealWatchdogPlan.METHOD) return null
         val identity = Binder.clearCallingIdentity()

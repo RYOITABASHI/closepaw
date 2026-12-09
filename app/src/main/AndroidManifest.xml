@@ -71,6 +71,24 @@
             android:launchMode="singleTask"
             android:excludeFromRecents="true" />
 
+        <!--
+            Item 4 binder re-accept trampoline (BinderReacceptPlan): translucent, fully transparent,
+            no content view, no animation; it finishes in onPostResume (not onCreate) so the process
+            briefly reports a resumed foreground activity. Started by the adb shell (uid 2000) only,
+            so it must be exported; the
+            INTERACT_ACROSS_USERS_FULL requirement (held by shell/root/system, never by third-party
+            apps - same guard as rikka.shizuku.ShizukuProvider below) keeps every app out.
+        -->
+        <activity
+            android:name=".app.BinderReacceptActivity"
+            android:theme="@style/Theme.ClosePaw.InvisibleTrampoline"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL"
+            android:taskAffinity=""
+            android:noHistory="true"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance" />
+
         <service
             android:name=".app.AgentService"
             android:exported="true"
