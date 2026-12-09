@@ -110,7 +110,7 @@ internal data class DrillPart2Result(
         .put("reason", reason ?: JSONObject.NULL)
         .put("reaccepted_at_ms", reacceptedAtMs ?: JSONObject.NULL)
         .put("dispatch_count", dispatchCount ?: JSONObject.NULL)
-        .put("prior_cycles", JSONArray(priorCycles.map(DrillPart2Result::encode)))
+        .put("prior_cycles", JSONArray(priorCycles.map { it.encode() }))
         .put("cycle_ended_elapsed_ms", cycleEndedElapsedMs ?: JSONObject.NULL)
         .put("drop_confirmed", dropConfirmed)
         .put("local_adb_state", if (dropConfirmed) "DEGRADED" else JSONObject.NULL)
