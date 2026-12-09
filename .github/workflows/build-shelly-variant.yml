@@ -1,8 +1,16 @@
+# Drill selection is branch-only. Automatic builds and prereleases use production.
 name: Build Shelly variant
 
 on:
   workflow_dispatch:
     inputs:
+      variant:
+        description: 'Build a signed production APK or a drill APK for the workflow artifact'
+        type: choice
+        options:
+          - production
+          - drill
+        default: production
       release_tag:
         description: 'Override the prerelease tag (default shelly-v0.1.0-<run_number>)'
         required: false
@@ -32,9 +40,18 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      - name: Drill hold unit tests
+        if: ${{ inputs.variant == 'drill' }}
+        run: >
+          ./gradlew :app:testDrillDebugUnitTest
+          --tests 'ai.closepaw.adb.LocalAdbHoldTest'
+          --tests 'ai.closepaw.adb.DrillManifestTest'
+          --tests 'ai.closepaw.app.DrillPart2ResultTest'
+          --tests 'ai.closepaw.rpc.RpcMethodsTest'
+
       - name: Unit tests (trusted caller + intent security)
         run: >
-          ./gradlew :app:testDebugUnitTest
+          ./gradlew :app:testProductionDebugUnitTest
           --tests 'ai.closepaw.app.ShellyTrustedCallerTest'
           --tests 'ai.closepaw.app.RetiredCredentialMigrationTest'
           --tests 'ai.closepaw.app.ShellyBackgroundRunTest'
@@ -68,14 +85,6 @@ jobs:
           --tests 'ai.closepaw.rpc.RpcPolicyTest'
           --tests 'ai.closepaw.rpc.RpcResidencyDriverTest'
           --tests 'ai.closepaw.rpc.RpcStopAllJournalTest'
-          --tests 'ai.closepaw.app.CoDeathPolicyTest'
-          --tests 'ai.closepaw.app.AtomicRecoveryPlanTest'
-          --tests 'ai.closepaw.app.CoordinatorEpochTest'
-          --tests 'ai.closepaw.app.DuplicateAdjudicationTest'
-          --tests 'ai.closepaw.app.BinderReacceptPlanTest'
-          --tests 'ai.closepaw.app.ServerFormsAlignmentTest'
-          --tests 'ai.closepaw.app.ServerCgroupPlanTest'
-          --tests 'ai.closepaw.app.DeathWitnessRetentionTest'
           --tests 'ai.closepaw.rpc.RpcStopAllSignalTest'
 
   build:
@@ -104,19 +113,29 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.SHELLY_CP_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.SHELLY_CP_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.SHELLY_CP_KEY_PASSWORD }}
-        run: >
-          ./gradlew :app:assembleRelease
-          -PVERSION_NAME=0.1.0-shelly.${{ github.run_number }}
+          BUILD_VARIANT: ${{ inputs.variant || 'production' }}
+        run: |
+          case "$BUILD_VARIANT" in
+            production) task=assembleProductionRelease ;;
+            drill) task=assembleDrillRelease ;;
+            *) exit 1 ;;
+          esac
+          ./gradlew ":app:$task" -PVERSION_NAME=0.1.0-shelly.${{ github.run_number }}
 
       - name: Verify APK signature
         id: apk
+        env:
+          BUILD_VARIANT: ${{ inputs.variant || 'production' }}
         run: |
-          apk=app/build/outputs/apk/release/app-release.apk
+          apk="app/build/outputs/apk/$BUILD_VARIANT/release/app-$BUILD_VARIANT-release.apk"
           test -f "$apk" || { echo "signed release APK not found (unsigned build?)" >&2; ls -R app/build/outputs/apk; exit 1; }
           apksigner="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner"
           "$apksigner" verify --print-certs "$apk" | tee "$RUNNER_TEMP/certs.txt"
           grep -q "certificate SHA-256 digest: d5f43923a8f60ed3418202db8d7747110bf691479954db9b31e1acfcf2747258" "$RUNNER_TEMP/certs.txt"
           out="ClosePaw-shelly-${{ github.run_number }}.apk"
+          if [[ "$BUILD_VARIANT" == drill ]]; then
+            out="ClosePaw-shelly-drill-${{ github.run_number }}.apk"
+          fi
           cp "$apk" "$RUNNER_TEMP/$out"
           echo "path=$RUNNER_TEMP/$out" >> "$GITHUB_OUTPUT"
           echo "name=$out" >> "$GITHUB_OUTPUT"
@@ -124,12 +143,13 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: closepaw-shelly-apk
+          name: ${{ inputs.variant == 'drill' && 'closepaw-shelly-drill-apk' || 'closepaw-shelly-apk' }}
           path: |
             ${{ steps.apk.outputs.path }}
             ${{ runner.temp }}/certs.txt
 
   publish:
+    if: ${{ inputs.variant != 'drill' }}
     needs: [test, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15

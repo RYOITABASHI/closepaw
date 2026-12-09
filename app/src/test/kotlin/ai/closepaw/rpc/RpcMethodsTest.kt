@@ -24,13 +24,28 @@ import org.junit.Test
  * FINAL failure bodies carry squad B's canonical status mapping.
  */
 class RpcMethodsTest {
+    private val drillRequests = mapOf(
+        "drill_hold_local_adb" to buildJsonObject { put("action", "arm") },
+        "drill_arm_manifest" to buildJsonObject {
+            put("window_start", 1_800_000_000_000L)
+            put("window_end", 1_800_000_060_000L)
+            put("min_battery_pct", 50)
+            put("require_idle", true)
+        },
+        "drill_disarm" to buildJsonObject {},
+        "drill_manifest_status" to buildJsonObject {},
+    )
+
     @Test fun methodTable() {
-        assertEquals(setOf(
+        val productionMethods = setOf(
             "get_device_state", "get_service_health", "get_wireless_debugging_state",
             "set_wireless_debugging", "get_local_adb_state", "restart_local_adb",
             "get_capabilities", "get_rpc_health", "cancel_request", "get_request_status",
-        ), RpcMethods.all.keys)
-        assertEquals(2, RpcMethods.all.values.count { it.safetyClass == RpcClass.WRITE_RECOVERY })
+        )
+        val expectedMethods = if (DRILL_RPC_ENABLED) productionMethods + drillRequests.keys else productionMethods
+        assertEquals(expectedMethods, RpcMethods.all.keys)
+        val expectedWriteCount = 2 + if (DRILL_RPC_ENABLED) drillRequests.size else 0
+        assertEquals(expectedWriteCount, RpcMethods.all.values.count { it.safetyClass == RpcClass.WRITE_RECOVERY })
         RpcMethods.all.values.forEach {
             assertEquals(RpcUiEffect.NONE, it.uiEffect)
             assertEquals(it.safetyClass == RpcClass.WRITE_RECOVERY, it.requiresWriteLease)
@@ -108,6 +123,34 @@ class RpcMethodsTest {
         assertTrue(evaluate(replay, first) is WriteDecision.Allowed)
         val reused = replay.request("set_wireless_debugging", enabledParams(true), key = "k2", nonce = "n1")
         assertEquals(RpcErrorCode.NONCE_REPLAY, (evaluate(replay, reused) as WriteDecision.Denied).code)
+    }
+
+    @Test fun drillMethodsUseWriteGateOnlyInDrill() = runTest {
+        for ((method, params) in drillRequests) {
+            val stack = RpcTestStack(FakeDevice())
+            if (!DRILL_RPC_ENABLED) {
+                assertNull(stack.gate.method(method))
+                continue
+            }
+
+            val request = stack.request(method, params)
+            suspend fun evaluate(): WriteDecision =
+                stack.gate.evaluate(RPC_TEST_DEVICE, 1, request, stack.deadlines.receive(request))
+
+            assertEquals(RpcErrorCode.POLICY_DENIED, (evaluate() as WriteDecision.Denied).code)
+            stack.grantLease()
+            stack.state.epoch = 2
+            assertEquals(RpcErrorCode.CONNECTION_FENCED, (evaluate() as WriteDecision.Denied).code)
+            stack.state.epoch = 1
+            stack.stopAll.transition(true)
+            assertEquals(RpcErrorCode.STOP_ALL_ACTIVE, (evaluate() as WriteDecision.Denied).code)
+            stack.stopAll.transition(false)
+            val permit = (evaluate() as WriteDecision.Allowed).permit
+            assertNull(stack.gate.start(permit))
+            stack.stopAll.transition(true)
+            val commit = stack.gate.commit(permit) { error("STOP-ALL must fence $method") }
+            assertEquals(RpcErrorCode.STOP_ALL_ACTIVE, (commit as CommitDecision.Denied).code)
+        }
     }
 
     @Test fun writesUseGateAndDesiredState() = runTest {
