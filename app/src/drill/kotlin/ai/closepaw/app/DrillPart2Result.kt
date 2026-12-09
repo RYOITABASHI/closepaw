@@ -96,7 +96,7 @@ internal data class DrillPart2Result(
     val cycleEndedElapsedMs: Long? = null,
     val dropConfirmed: Boolean = false,
 ) {
-    fun encode() = JSONObject()
+    fun encode(): JSONObject = JSONObject()
         .put("manifest_id", manifestId)
         .put("started_at_ms", startedAtMs)
         .put("pre", pre?.encode() ?: JSONObject.NULL)
