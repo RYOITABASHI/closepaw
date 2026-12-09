@@ -1,3 +1,4 @@
+# Flavor paths for this drill branch. The public release job builds production.
 name: Release
 on:
   push:
@@ -25,11 +26,11 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: closepaw
           KEY_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-        run: ./gradlew :app:assembleRelease
+        run: ./gradlew :app:assembleProductionRelease
       - name: Upload to Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "${GITHUB_REF#refs/tags/}" \
             --generate-notes \
-            app/build/outputs/apk/release/app-release.apk
+            app/build/outputs/apk/production/release/app-production-release.apk

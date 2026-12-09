@@ -66,7 +66,10 @@ internal class RpcMethodExecutor(
             when (request.method) {
                 "set_wireless_debugging" -> writeWireless(request, execution, startedAt)
                 "restart_local_adb" -> writeRestart(request, execution, startedAt)
-                else -> read(request, startedAt)
+                else -> {
+                    val drill = if (DRILL_RPC_ENABLED) DrillHoldRpc.execute(request, execution, startedAt, clock) else null
+                    drill ?: read(request, startedAt)
+                }
             }
         } catch (failure: RpcMethodExecutorFailure) {
             RpcExecutionResult(
@@ -308,7 +311,7 @@ internal class RpcMethodExecutor(
     private class GateAbort(val code: RpcErrorCode, val reason: String? = null) : RuntimeException()
 }
 
-private fun fail(code: RpcErrorCode, reason: String? = null): Nothing =
+internal fun fail(code: RpcErrorCode, reason: String? = null): Nothing =
     throw RpcMethodExecutorFailure(code, reason)
 
 // Failure carrier for the file-local fail(): deliberate method failures are
@@ -329,6 +332,7 @@ private class RpcMethodExecutorFailure(val code: RpcErrorCode, val reason: Strin
  * gate refuses admission when the lease's remaining budget is below it.
  */
 internal fun rpcMethodRegistry(device: RpcDevice): RpcMethodRegistry = RpcMethodRegistry { method ->
+    if (DRILL_RPC_ENABLED) DrillHoldRpc.descriptor(method)?.let { return@RpcMethodRegistry it }
     val catalog = RpcMethods.all[method] ?: return@RpcMethodRegistry null
     RpcMethodDescriptor(
         method = method,
