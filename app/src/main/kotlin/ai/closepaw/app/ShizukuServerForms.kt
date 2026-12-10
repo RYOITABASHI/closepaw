@@ -9,6 +9,13 @@ package ai.closepaw.app
  * the watchdog, the inventory probe and the witness (pid 2100 lived 20:33-21:03 uncounted).
  * Every count form now enumerates by name AND by class identity (an argv entry equal to
  * [ENTRY_CLASS]); every start form passes [NICE_NAME_ARG] and runs under [START_LOCK_FILE].
+ *
+ * Bounded-read rule (2026-12-10): no shell pipeline in this codebase may feed `tr` (or any
+ * filter) directly from a `/proc/<pid>/cmdline` redirect. A cmdline read can fail to reach
+ * EOF for some process states, and an unbounded `tr` then spins forever as an orphan,
+ * draining the battery (field incident 2026-12-10: two runaway `tr` processes, 205 and
+ * 395 CPU-minutes). Every cmdline read goes through `head -c 8192` first, so the filter's
+ * input is a finite pipe with a guaranteed EOF and the filter dies with its parent.
  */
 internal object ShizukuServerForms {
     const val NICE_NAME = "shizuku_server"
@@ -38,7 +45,7 @@ internal object ShizukuServerForms {
             pidof $NICE_NAME 2>/dev/null | tr ' ' '\n'
             for cp_f in §(grep -l -E '^(/system/bin/)?app_process' /proc/[0-9]*/cmdline 2>/dev/null); do
               cp_p=§{cp_f#/proc/}; cp_p=§{cp_p%/cmdline}
-              if tr '\000' '\n' < "§cp_f" 2>/dev/null | grep -qx '${ENTRY_CLASS.replace(".", "\\.")}'; then
+              if head -c 8192 "§cp_f" 2>/dev/null | tr '\000' '\n' | grep -qx '${ENTRY_CLASS.replace(".", "\\.")}'; then
                 echo "§cp_p"
               fi
             done
