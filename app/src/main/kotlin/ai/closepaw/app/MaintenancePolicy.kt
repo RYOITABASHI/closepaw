@@ -729,7 +729,7 @@ internal object HealWatchdogPlan {
     fun probeCommand(): String = """
         matches() {
           case "§p" in ''|0|*[!0-9]*) return 1;; esac;
-          [ "§(tr '\000' '\n' 2>/dev/null < /proc/§p/cmdline | tail -n 1)" = "§1" ];
+          [ "§(head -c 8192 /proc/§p/cmdline 2>/dev/null | tr '\000' '\n' | tail -n 1)" = "§1" ];
         };
         p=§(cat $PID_FILE 2>/dev/null);
         if matches $NAME; then echo "$RUNNING_MARKER §p"; else echo $ABSENT_MARKER; fi
@@ -825,7 +825,7 @@ internal object HealWatchdogPlan {
     fun launchCommand(script: String): String = """
         matches() {
           case "§p" in ''|0|*[!0-9]*) return 1;; esac;
-          [ "§(tr '\000' '\n' 2>/dev/null < /proc/§p/cmdline | tail -n 1)" = "§1" ];
+          [ "§(head -c 8192 /proc/§p/cmdline 2>/dev/null | tr '\000' '\n' | tail -n 1)" = "§1" ];
         };
         p=§(cat $PID_FILE 2>/dev/null);
         if matches $NAME; then echo "$RUNNING_MARKER §p"; exit 0; fi;
@@ -951,7 +951,7 @@ internal object IdentityWitnessPlan {
           p=§(cat "${HealWatchdogPlan.PID_FILE}" 2>/dev/null);
           case "§p" in ''|0|*[!0-9]*) echo '?'; return;; esac;
           [ -d "/proc/§p" ] || return;
-          name=§(tr '\000' '\n' 2>/dev/null < "/proc/§p/cmdline" | tail -n 1);
+          name=§(head -c 8192 "/proc/§p/cmdline" 2>/dev/null | tr '\000' '\n' | tail -n 1);
           case "§name" in
             "${HealWatchdogPlan.NAME}"|"${HealWatchdogPlan.FORMER_NAME_ONLY_COUNTER}") sample "§p";;
             '') echo '?';;
