@@ -533,7 +533,14 @@ class RpcConnectionManager(
                 })
             }
         }
-        if (lifecycle.state != RpcState.AUTH_BLOCKED) localAuthRetry.clear()
+        if (lifecycle.state == RpcState.AUTH_BLOCKED) {
+            // Arm the local retry deadline on entry only: ticks keep
+            // calling move() while parked, and re-arming on every call
+            // would push the deadline forward forever.
+            if (previous != RpcState.AUTH_BLOCKED) localAuthRetry.onParked(now())
+        } else {
+            localAuthRetry.clear()
+        }
         publish()
     }
 

@@ -70,7 +70,14 @@ internal fun rpcAuthFailureEvent(userUnlocked: Boolean, credentialState: RpcCred
         RpcLifecycleEvent.AUTH_FAILURE
     }
 
-/** A deadline exists only for a block caused by local client auth assembly. */
+/**
+ * The local retry deadline for an AUTH_BLOCKED park. Armed on every entry
+ * into the park — a local client-auth build failure ([onBuildFailure]) or a
+ * transport-level auth rejection ([onParked]) — so a parked manager always
+ * re-enters connect() on the periodic driver instead of waiting forever for
+ * an external trigger (unlock edge, identity change). [isDue] still gates
+ * on usable credential material, so EXPIRED / NOT_ENROLLED parks never spin.
+ */
 internal class RpcLocalAuthRetry {
     private var retryAt: Long? = null
 
@@ -78,6 +85,11 @@ internal class RpcLocalAuthRetry {
         if (!hasBuiltClientAuth) return RpcLifecycleEvent.AUTH_FAILURE_RETRYABLE
         retryAt = nowMs + 120_000L
         return RpcLifecycleEvent.AUTH_FAILURE
+    }
+
+    /** Arms the retry deadline when the manager parks in AUTH_BLOCKED. */
+    fun onParked(nowMs: Long) {
+        retryAt = nowMs + 120_000L
     }
 
     fun isDue(state: RpcState, credentialState: RpcCredentialState, nowMs: Long): Boolean =
