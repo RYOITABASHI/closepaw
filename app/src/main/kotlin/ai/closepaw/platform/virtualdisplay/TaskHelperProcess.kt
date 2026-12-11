@@ -118,8 +118,14 @@ internal class TaskHelperProcess(private val shell: AdbShellChannel) {
                     printf '%s\n' GONE
                     exit 0
                 fi
-                cmdline=$(tr '\000' '\n' < "${'$'}proc/cmdline" 2>/dev/null)
+                # The probe read preserves the read_status contract below; the
+                # bounded head keeps tr's input finite (an unbounded tr on a
+                # /proc cmdline can spin forever and orphan).
+                head -c 1 "${'$'}proc/cmdline" >/dev/null 2>&1
                 read_status=${'$'}?
+                if [ "${'$'}read_status" -eq 0 ]; then
+                    cmdline=$(head -c 8192 "${'$'}proc/cmdline" 2>/dev/null | tr '\000' '\n')
+                fi
                 if [ "${'$'}read_status" -ne 0 ]; then
                     # UNREADABLE: the read itself failed. Any partial output
                     # is untrustworthy and must never reach the identity

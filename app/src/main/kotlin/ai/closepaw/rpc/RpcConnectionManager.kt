@@ -129,6 +129,7 @@ class RpcConnectionManager(
                     if (lastAuthTransition == null) lastAuthTransition = last
                     authHistoryLoaded = true
                 }
+                Log.w("ClosePawMcpAudit", "rpc tick loop started")
                 while (true) {
                     val sleep = synchronized(lock) {
                         if (scope !== worker) return@launch
@@ -142,6 +143,7 @@ class RpcConnectionManager(
     }
 
     override fun stop() {
+        Log.w("ClosePawMcpAudit", "rpc manager stop() called")
         synchronized(lock) {
             scope?.cancel()
             scope = null
@@ -203,6 +205,7 @@ class RpcConnectionManager(
         status = if (unlocked) credentials.status() else RpcCredentialStatus(null, RpcCredentialState.UNAVAILABLE)
         if (!unlocked || status.state == RpcCredentialState.NOT_ENROLLED) {
             if (socket != null) closeSocket("credentials_unavailable")
+            parkDiag("locked_or_not_enrolled")
             move(RpcLifecycleEvent.DISABLE)
             return
         }
@@ -261,10 +264,15 @@ class RpcConnectionManager(
             }
         }
         if (stopped) {
+            parkDiag("stopped")
             maintainHeartbeat()
             return
         }
-        if (activeNetwork == null) return
+        if (activeNetwork == null) {
+            parkDiag("no_network")
+            return
+        }
+        parkDiag("reached_retry_eval")
 
         // A fresh user unlock is an explicit-retry trigger: it is the
         // event that proves credential storage is reachable again, and it
@@ -533,8 +541,41 @@ class RpcConnectionManager(
                 })
             }
         }
-        if (lifecycle.state != RpcState.AUTH_BLOCKED) localAuthRetry.clear()
+        if (lifecycle.state == RpcState.AUTH_BLOCKED) {
+            // Arm the local retry deadline on entry only: ticks keep
+            // calling move() while parked, and re-arming on every call
+            // would push the deadline forward forever.
+            if (previous != RpcState.AUTH_BLOCKED) {
+                localAuthRetry.onParked(now())
+                Log.w("ClosePawMcpAudit", "rpc auth retry armed: deadline_in_ms=120000")
+            }
+        } else {
+            localAuthRetry.clear()
+        }
+        if (reason == "local_retry_timer") {
+            Log.w("ClosePawMcpAudit", "rpc local retry timer fired")
+        }
         publish()
+    }
+
+    private var lastParkDiag: String? = null
+
+    /**
+     * Diagnostic: while parked in AUTH_BLOCKED, name the tick branch that
+     * keeps the manager from re-entering connect(). Logged only when the
+     * blocker changes, so the audit log stays lean.
+     */
+    private fun parkDiag(blocker: String) {
+        if (lifecycle.state != RpcState.AUTH_BLOCKED) {
+            if (lastParkDiag != null) {
+                lastParkDiag = null
+                Log.w("ClosePawMcpAudit", "rpc park cleared")
+            }
+            return
+        }
+        if (blocker == lastParkDiag) return
+        lastParkDiag = blocker
+        Log.w("ClosePawMcpAudit", "rpc park blocker: $blocker deadline=${localAuthRetry.deadline()} now=${now()}")
     }
 
     private fun publish() {
