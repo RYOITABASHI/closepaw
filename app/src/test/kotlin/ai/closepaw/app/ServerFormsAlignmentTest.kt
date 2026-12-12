@@ -97,16 +97,18 @@ class ServerFormsAlignmentTest {
         assertEquals(emptyList<String>(), offenders)
     }
 
-    @Test fun watchdogV4ReplacesTheNameOnlyCounter() {
-        assertEquals("closepaw-heal-watchdog-v4", HealWatchdogPlan.NAME)
+    @Test fun watchdogV5ReplacesFormerCounters() {
+        assertEquals("closepaw-heal-watchdog-v5", HealWatchdogPlan.NAME)
         assertEquals("closepaw-heal-watchdog-v3", HealWatchdogPlan.FORMER_NAME_ONLY_COUNTER)
+        assertEquals("closepaw-heal-watchdog-v4", HealWatchdogPlan.FORMER_UNBOUNDED_COUNTER)
         val launch = HealWatchdogPlan.launchCommand(HealWatchdogPlan.script(authority))
-        assertTrue(launch.contains("|| matches ${HealWatchdogPlan.FORMER_NAME_ONLY_COUNTER}; then"))
+        assertTrue(launch.contains("|| matches ${HealWatchdogPlan.FORMER_NAME_ONLY_COUNTER} || matches ${HealWatchdogPlan.FORMER_UNBOUNDED_COUNTER}; then"))
         assertTrue(launch.contains("kill -TERM"))
-        // The probe reports a v3 as absent so the ensure deploys v4 (which replaces it).
+        // The probe reports former versions as absent so ensure deploys v5.
         val probe = HealWatchdogPlan.probeCommand()
         assertTrue(probe.contains("if matches ${HealWatchdogPlan.NAME}; then"))
         assertFalse(probe.contains(HealWatchdogPlan.FORMER_NAME_ONLY_COUNTER))
+        assertFalse(probe.contains(HealWatchdogPlan.FORMER_UNBOUNDED_COUNTER))
         // Content-call contract unchanged.
         val script = HealWatchdogPlan.script(authority)
         assertTrue(script.contains("content call --uri content://$authority --method ${HealWatchdogPlan.METHOD}"))
@@ -115,8 +117,9 @@ class ServerFormsAlignmentTest {
         // Absence and the witness line both use the shared enumeration.
         assertTrue(script.contains("if [ -n \"\$(${ShizukuServerForms.SERVER_PIDS_FN})\" ]; then absent_since=;"))
         assertTrue(script.contains("sp=\$(${ShizukuServerForms.SERVER_PIDS_FN} | head -n 1);"))
-        // The identity witness still samples a v3 during the hand-over.
+        // The identity witness still samples v3 and v4 during the hand-over.
         assertTrue(IdentityWitnessPlan.PROBE_COMMAND.contains("\"${HealWatchdogPlan.FORMER_NAME_ONLY_COUNTER}\""))
+        assertTrue(IdentityWitnessPlan.PROBE_COMMAND.contains("\"${HealWatchdogPlan.FORMER_UNBOUNDED_COUNTER}\""))
     }
 
     @Test fun oneLineKeepsCompoundOpenersAndTerminatesCommands() {

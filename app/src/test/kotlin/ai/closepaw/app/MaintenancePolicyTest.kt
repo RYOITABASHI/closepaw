@@ -509,9 +509,10 @@ class MaintenancePolicyTest {
     @Test fun watchdogLaunchIsSingleInstanceAndDetached() {
         val cmd = HealWatchdogPlan.launchCommand("sleep 1")
         assertEquals(true, cmd.contains("if matches ${HealWatchdogPlan.NAME}; then echo"))
-        // Item 5: v3 (name-only counter) is replaced like v1/v2.
+        // All former names use the same replacement path.
         assertEquals(true, cmd.contains(
-            "if matches closepaw-heal-watchdog-v1 || matches closepaw-heal-watchdog-v2 || matches closepaw-heal-watchdog-v3; then",
+            "if matches closepaw-heal-watchdog-v1 || matches closepaw-heal-watchdog-v2 || " +
+                "matches closepaw-heal-watchdog-v3 || matches closepaw-heal-watchdog-v4; then",
         ))
         assertEquals(true, cmd.contains("kill -TERM"))
         assertEquals(true, cmd.contains("timeout 21 sh -c 'flock 9'"))

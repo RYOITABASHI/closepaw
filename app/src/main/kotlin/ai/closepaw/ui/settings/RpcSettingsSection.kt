@@ -172,15 +172,20 @@ private fun RpcChannelCard() {
         errorRes = 0
         noticeRes = 0
         scope.launch {
-            withContext(Dispatchers.IO) {
+            val removed = withContext(Dispatchers.IO) {
                 val store = RpcSettingsStore(context)
-                store.clearIdentity()
+                if (!store.clearIdentity()) return@withContext false
                 store.setEnabled(false)
                 McpServerController.sync(context)
+                true
             }
             reload()
             busy = false
-            Toast.makeText(context, removedMessage, Toast.LENGTH_SHORT).show()
+            if (removed) {
+                Toast.makeText(context, removedMessage, Toast.LENGTH_SHORT).show()
+            } else {
+                errorRes = R.string.rpc_identity_remove_failed
+            }
         }
     }
 

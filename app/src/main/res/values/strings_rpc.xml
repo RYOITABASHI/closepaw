@@ -38,4 +38,5 @@
     <string name="rpc_remove_identity_confirm">Remove this identity?</string>
     <string name="rpc_remove_identity_action">Remove</string>
     <string name="rpc_identity_removed">Identity removed. Enroll again to reactivate the channel.</string>
+    <string name="rpc_identity_remove_failed">Could not remove the identity. Try again.</string>
 </resources>
