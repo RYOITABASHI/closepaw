@@ -35,6 +35,19 @@ class LocalAdbHoldTest {
     }
 
     @Test
+    fun coordinatorHoldBlocksReconnectUntilReleased() {
+        var elapsed = 1_000L
+        val hold = LocalAdbHold(mockk()) { elapsed }
+        val trial = hold.begin(elapsed, windowManifestId = "window")
+        trial.markDropped(elapsed)
+
+        elapsed += 600_000
+        assertTrue(hold.blocksReconnect())
+        assertTrue(hold.clear(trial))
+        assertFalse(hold.blocksReconnect())
+    }
+
+    @Test
     fun expiryIsMeasuredFromDropAndCannotBeExtendedByAnotherArm() {
         var elapsed = 1_000L
         val hold = LocalAdbHold(mockk()) { elapsed }

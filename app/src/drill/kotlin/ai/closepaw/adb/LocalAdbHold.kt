@@ -14,10 +14,10 @@ internal class LocalAdbHold(
     context: Context,
     private val now: () -> Long = SystemClock::elapsedRealtime,
 ) {
-    class Trial(val armedAt: Long) {
+    class Trial(val armedAt: Long, val windowManifestId: String? = null) {
         @Volatile var droppedAt: Long? = null
             private set
-        val expiresAt: Long? get() = droppedAt?.plus(HOLD_MS)
+        val expiresAt: Long? get() = if (windowManifestId == null) droppedAt?.plus(HOLD_MS) else null
         var releaseJob: Job? = null
 
         fun markDropped(at: Long) {
@@ -35,9 +35,9 @@ internal class LocalAdbHold(
         return trial.expiresAt?.let { now() < it } ?: true
     }
 
-    fun begin(armedAt: Long): Trial {
+    fun begin(armedAt: Long, windowManifestId: String? = null): Trial {
         check(current == null)
-        return Trial(armedAt).also { current = it }
+        return Trial(armedAt, windowManifestId).also { current = it }
     }
 
     fun clear(trial: Trial): Boolean {

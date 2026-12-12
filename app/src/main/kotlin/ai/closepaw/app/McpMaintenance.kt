@@ -78,7 +78,7 @@ internal class McpMaintenance(
     private var recoveryDeadlineJob: Job? = null
     private val probeBlindRebind = ProbeBlindRebindWindow()
     @Volatile private var confirmedReplacement: LiveServerRebindTiming.Replacement? = null
-    private var lastReadyServer: ShizukuServerIdentity.Present? = null
+    @Volatile private var lastReadyServer: ShizukuServerIdentity.Present? = null
     private val selfRestartAttachment = SelfRestartAttachmentWindow()
     private val healEvents = EventJournal { File(app.filesDir, "heal-events.jsonl") }
     private val incidentStore by lazy { ShizukuIncidentStore(healPrefs) }
@@ -1122,6 +1122,10 @@ internal class McpMaintenance(
         val passStartedAt = System.currentTimeMillis()
         val passStartedElapsed = SystemClock.elapsedRealtime()
         val adbWasConnected = channel.isConnected()
+        if (LOCAL_ADB_DRILL_ENABLED) checkStep("drillPart2") {
+            DrillPart2.onMaintenancePass(app, this)
+            "checked"
+        }
         reconcilePendingSelfRestart()
         checkStep("atomicRecovery") { reconcileAtomicRecovery(); "checked" }
         // Capture and attempt to stage the existing evidence before any recovery writes.
@@ -1153,6 +1157,11 @@ internal class McpMaintenance(
                 }
             }
         }
+        // Let the drill claim a returning channel before any Shizuku recovery can use it.
+        if (LOCAL_ADB_DRILL_ENABLED && !adbWasConnected && channel.isConnected()) checkStep("drillPart2Reconnect") {
+            DrillPart2.onMaintenancePass(app, this)
+            "checked"
+        }
         observeAdbGeneration()
         // A reconnect can expose evidence that was inaccessible at the start of the pass.
         if (!adbWasConnected && adb == "connected") {
@@ -1164,8 +1173,16 @@ internal class McpMaintenance(
             if (automaticHealingStopped) watchdogResidency.wireName else ensureWatchdog()
         }
         val shizukuState = checkStep("shizuku") {
+            val drillInventoryBeforeRefresh = if (LOCAL_ADB_DRILL_ENABLED) lastInventory else null
             ShizukuReadiness.observeBinder(::advanceCoordinatorGeneration)
             val previous = refreshShizukuReadiness()
+            // The first pass can establish inventory here. Give the drill that evidence before writes.
+            if (LOCAL_ADB_DRILL_ENABLED && lastInventory != drillInventoryBeforeRefresh) {
+                checkStep("drillPart2Inventory") {
+                    DrillPart2.onMaintenancePass(app, this)
+                    "checked"
+                }
+            }
             migrateSelfRestartBudget()
             observeSelfRestartAttachment(previous)
             if (!previous.ready && incidentStore.open() == null) updateIncident { it }
@@ -1193,10 +1210,6 @@ internal class McpMaintenance(
         checkStep("deathHarvestAfter") { harvestDeathSnapshots() }
         lastCheck = Check(System.currentTimeMillis(), accessibility, adb, watchdog)
         scheduleIncidentRetry(passStartedAt, passStartedElapsed)
-        if (LOCAL_ADB_DRILL_ENABLED) checkStep("drillPart2") {
-            DrillPart2.onMaintenancePass(app, this)
-            "checked"
-        }
         return shizukuState
     }
 
@@ -2136,6 +2149,8 @@ internal class McpMaintenance(
     internal fun drillWriteRefused(): Boolean = writeRefusal() != null
 
     internal fun drillInventory(): ShizukuInventory? = lastInventory
+
+    internal fun drillLastReadyServer(): ShizukuServerIdentity.Present? = lastReadyServer
 
     internal fun drillAdbDegraded(): Boolean =
         !channel.isConnected() && channel.paired &&

@@ -132,11 +132,12 @@ internal object DrillHoldRpc {
         trial.releaseJob = worker.rpcDrillScope.launch(start = CoroutineStart.UNDISPATCHED) {
             var reason = "worker_stopped"
             try {
-                val remaining = checkNotNull(trial.expiresAt) - SystemClock.elapsedRealtime()
-                val stopped = withTimeoutOrNull(remaining) {
-                    RpcStopAllSignal.transitions.onSubscription {
-                        if (RpcStopAllSignal.isRaised()) emit(true)
-                    }.first { it }
+                suspend fun awaitStop() = RpcStopAllSignal.transitions.onSubscription {
+                    if (RpcStopAllSignal.isRaised()) emit(true)
+                }.first { it }
+                val expiresAt = trial.expiresAt
+                val stopped = if (expiresAt == null) awaitStop() else {
+                    withTimeoutOrNull(expiresAt - SystemClock.elapsedRealtime()) { awaitStop() }
                 }
                 reason = if (stopped == true) "stop_all" else "expired"
             } catch (cancelled: CancellationException) {

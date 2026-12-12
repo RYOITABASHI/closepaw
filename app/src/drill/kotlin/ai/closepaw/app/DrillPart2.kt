@@ -1,10 +1,8 @@
 package ai.closepaw.app
 
 import ai.closepaw.adb.DrillManifest
-import ai.closepaw.adb.DrillManifestAction
 import ai.closepaw.adb.DrillManifestStore
-import ai.closepaw.adb.LocalAdbHold
-import ai.closepaw.adb.nextAction
+import ai.closepaw.adb.canFire
 import ai.closepaw.rpc.DrillHoldRpc
 import ai.closepaw.rpc.RpcStopAllSignal
 import android.content.Context
@@ -19,260 +17,364 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-/** Driven by maintenance, with the long observations outside the recovery mutex. */
 internal object DrillPart2 {
-    private const val SAMPLE_MS = 15_000L
-    private const val RELEASE_BY_MS = 270_000L
+    private const val FAST_SAMPLE_MS = 15_000L
+    private const val SLOW_SAMPLE_MS = 60_000L
     private const val RECOVERY_MS = 600_000L
     private const val CONTROL_POLL_MS = 1_000L
 
-    private var task: Job? = null
+    private val observation = Mutex()
+    @Volatile private var task: Job? = null
+    // Accessed only under observation. Disk remains authoritative across process restarts.
+    private var checkpoint: DrillPart2Result? = null
 
-    @Synchronized
     fun busy(context: Context): Boolean =
-        task?.isCompleted == false || DrillPart2Results.hasFiringCheckpoint(context.filesDir)
+        task?.isCompleted == false ||
+            DrillPart2Results.hasFiringCheckpoint(context.filesDir, DrillManifestStore.peek(context.filesDir)?.id)
 
-    @Synchronized
-    fun onMaintenancePass(context: Context, worker: McpMaintenance) {
-        if (task?.isCompleted == false) return
+    /** Called with the recovery mutex held, including after reconnect and before Shizuku writes. */
+    suspend fun onMaintenancePass(context: Context, worker: McpMaintenance) = observation.withLock {
+        val observing = try {
+            advance(context, worker, maintenancePass = true)
+        } catch (error: Exception) {
+            releaseHold(worker)
+            throw error
+        }
+        if (!observing || task?.isCompleted == false) return@withLock
         task = worker.rpcDrillScope.launch {
             try {
-                evaluate(context, worker)
+                while (true) {
+                    delay(CONTROL_POLL_MS)
+                    if (!observation.withLock { advance(context, worker, maintenancePass = false) }) break
+                }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                Log.w("DrillPart2", "Drill evaluation failed", error)
-            }
-        }
-    }
-
-    private suspend fun evaluate(app: Context, worker: McpMaintenance) {
-        val files = app.filesDir
-        val results = DrillPart2Results(app)
-        val pending = results.read()
-        if (pending?.releasedAtMs != null) {
-            observeRecovery(app, worker, results, pending)
-            return
-        }
-        val manifest = DrillManifestStore.peek(files) ?: return
-        if (manifest.consumed) return
-        // Final publication precedes consumption. Recover if the process stopped between them.
-        if (DrillPart2Results.readLast(files)?.optString("manifest_id") == manifest.id) {
-            DrillManifestStore.consume(files, manifest.id)
-            return
-        }
-
-        val checkpoint = pending?.takeIf { it.manifestId == manifest.id }
-        val cycles = checkpoint?.let {
-            it.priorCycles + it.copy(
-                priorCycles = emptyList(),
-                outcome = it.outcome ?: DrillPart2Outcome.INTERRUPTED,
-            )
-        }.orEmpty()
-        val now = System.currentTimeMillis()
-        when (action(app, manifest, now)) {
-            DrillManifestAction.WAIT -> Unit
-            DrillManifestAction.FINISH_WINDOW -> finishWindow(app, manifest, results, cycles)
-            DrillManifestAction.START_CYCLE -> {
-                val lastCycleEnd = checkpoint?.cycleEndedElapsedMs
-                if (lastCycleEnd != null && checkpoint.bootCount == bootCount(app) &&
-                    SystemClock.elapsedRealtime() - lastCycleEnd in 0L until SAMPLE_MS
-                ) return
-                val cycle = runCycle(app, worker, manifest, results, cycles) ?: return
-                if (cycle.releasedAtMs != null) {
-                    observeRecovery(app, worker, results, cycle)
-                } else if (System.currentTimeMillis() > manifest.windowEnd) {
-                    finishWindow(app, manifest, results, cycles + cycle.copy(priorCycles = emptyList()))
+                Log.w("DrillPart2", "Drill observation failed", error)
+                worker.checkRecovery()
+            } finally {
+                withContext(NonCancellable) {
+                    observation.withLock {
+                        releaseHold(worker)
+                        checkpoint = null
+                    }
                 }
             }
         }
     }
 
-    private suspend fun finishWindow(
-        app: Context,
-        manifest: DrillManifest,
-        results: DrillPart2Results,
-        cycles: List<DrillPart2Result>,
-    ) {
-        if (DrillManifestStore.peek(app.filesDir)?.id != manifest.id) return
-        results.finish(DrillPart2Result(
-            manifestId = manifest.id,
-            startedAtMs = cycles.firstOrNull()?.startedAtMs ?: manifest.windowStart,
-            pre = null,
-            priorCycles = cycles,
-            outcome = DrillPart2Outcome.NO_NATURAL_DEATH_IN_WINDOW,
-        ))
-        DrillManifestStore.consume(app.filesDir, manifest.id)
+    private suspend fun advance(app: Context, worker: McpMaintenance, maintenancePass: Boolean): Boolean {
+        val files = app.filesDir
+        val manifest = DrillManifestStore.peek(files)
+        val now = System.currentTimeMillis()
+        val elapsed = SystemClock.elapsedRealtime()
+        if (manifest == null || now < manifest.windowStart) {
+            releaseHold(worker)
+            checkpoint = null
+            return false
+        }
+        val results = DrillPart2Results(app)
+        val saved = checkpoint?.takeIf { it.manifestId == manifest.id } ?: run {
+            if (DrillPart2Results.readLast(files)?.optString("manifest_id") == manifest.id) {
+                // Final publication precedes consumption. Recover the gap after a process restart.
+                DrillManifestStore.consume(files, manifest.id)
+                releaseHold(worker)
+                return false
+            }
+            results.read()?.takeIf { it.manifestId == manifest.id }
+        }
+        if (manifest.consumed && saved?.releasedAtMs == null) {
+            releaseHold(worker)
+            checkpoint = null
+            return false
+        }
+        var session = if (saved?.releasedAtMs != null) saved.copy(observationSession = true)
+            else DrillPart2Result.resume(manifest.id, minOf(now, manifest.windowEnd), saved)
+
+        if (now <= manifest.windowEnd && !manifest.consumed) {
+            val before = session
+            if (maintenancePass) session = session.copy(lastPassAtMs = now)
+            if (RpcStopAllSignal.isRaised()) {
+                releaseHold(worker)
+                session = afterRelease(worker, session)
+            } else {
+                session = sampleAndManageHold(app, worker, manifest, results, session, now, elapsed, maintenancePass)
+            }
+            if (maintenancePass || saved == null || session != before ||
+                now - (session.lastCheckpointAtMs ?: session.startedAtMs) !in 0L until SLOW_SAMPLE_MS
+            ) session = persist(results, session)
+        } else {
+            releaseHold(worker)
+            val stopped = afterRelease(worker, session)
+            session = if (stopped != session) persist(results, stopped) else stopped
+            if (session.releasedAtMs != null && session.outcome == null && !manifest.consumed) {
+                // Close the observation window while allowing the already-started recovery deadline to run.
+                DrillManifestStore.consume(files, manifest.id)
+            }
+        }
+
+        if (session.releasedAtMs != null && session.outcome == null && !RpcStopAllSignal.isRaised()) {
+            val recovered = observeRecovery(app, worker, results, session)
+            session = if (recovered != session) persist(results, recovered) else recovered
+        }
+
+        if (now <= manifest.windowEnd && !manifest.consumed) return true
+        if (session.releasedAtMs != null && session.outcome == null && !RpcStopAllSignal.isRaised()) return true
+
+        if (DrillManifestStore.peek(files)?.id == manifest.id) {
+            if (session.releasedAtMs != null && session.outcome == null && RpcStopAllSignal.isRaised()) {
+                session = session.copy(outcome = DrillPart2Outcome.INTERRUPTED, reason = "stop_all")
+            }
+            results.finish(session.windowOutcome())
+            DrillManifestStore.consume(files, manifest.id)
+        }
+        checkpoint = null
+        return false
     }
 
-    private suspend fun runCycle(
+    private suspend fun sampleAndManageHold(
         app: Context,
         worker: McpMaintenance,
         manifest: DrillManifest,
         results: DrillPart2Results,
-        cycles: List<DrillPart2Result>,
-    ): DrillPart2Result? {
+        session: DrillPart2Result,
+        now: Long,
+        elapsed: Long,
+        maintenancePass: Boolean,
+    ): DrillPart2Result {
         val channel = worker.rpcAdbChannel
-        var trial: LocalAdbHold.Trial? = null
-        var owner: LocalAdbHold? = null
+        val currentBoot: Int?
+        val gates: DrillPart2Gates
+        val state: DrillPart2State
+        val inventory: ShizukuInventory?
+        var observed = session
+        var sampled = false
         try {
-            var cycle = worker.withRpcRecoveryWrite {
-                val now = System.currentTimeMillis()
-                if (!worker.rpcDrillCanArm() || action(app, manifest, now) != DrillManifestAction.START_CYCLE ||
-                    !channel.paired || !channel.isConnected()
-                ) return@withRpcRecoveryWrite null
-                val pre = observeState(worker)
-                // Establish that the server was alive before attempting to capture its death.
-                if (pre.serverIdentity !is ShizukuServerIdentity.Present ||
-                    pre.binderState != ShizukuBinderState.ATTACHED
-                ) return@withRpcRecoveryWrite null
-                val initial = DrillPart2Result(
-                    manifestId = manifest.id, startedAtMs = now, pre = pre,
-                    bootCount = bootCount(app), priorCycles = cycles,
+            gates = readGates(app, worker)
+            currentBoot = bootCount(app)
+            inventory = worker.drillInventory()
+            state = observeState(inventory)
+            observed = observed.copy(gates = gates)
+            val interval = if (session.deathStartedAtMs != null || gates.channelHeld) FAST_SAMPLE_MS else SLOW_SAMPLE_MS
+            val last = session.samples.lastOrNull()
+            val sinceLastSample = session.lastSampleElapsedMs?.let { elapsed - it }
+            if (last == null || sinceLastSample == null || currentBoot != session.sessionBootCount ||
+                sinceLastSample !in 0L until interval || last.binderState != state.binderState ||
+                (session.pre == null && state.binderState == ShizukuBinderState.ATTACHED &&
+                    state.serverIdentity is ShizukuServerIdentity.Present)
+            ) {
+                if (observed.pre == null && observed.deathStartedAtMs == null &&
+                    state.binderState == ShizukuBinderState.UNAVAILABLE
+                ) {
+                    worker.drillLastReadyServer()?.let { identity ->
+                        observed = observed.copy(
+                            pre = DrillPart2State(identity, state.appPid, ShizukuBinderState.ATTACHED),
+                            bootCount = currentBoot,
+                        )
+                    }
+                }
+                val heal = SelfRestartDiagnostics.read(app)
+                val sample = DrillPart2Sample(
+                    atMs = now,
+                    elapsedSinceDropMs = if (last != null && sinceLastSample != null &&
+                        currentBoot == session.sessionBootCount && sinceLastSample >= 0L
+                    ) last.elapsedSinceDropMs + sinceLastSample else 0L,
+                    decision = heal.lastDecision,
+                    decisionAtMs = heal.decisionAtMs,
+                    binderState = state.binderState,
+                    inventoryUnavailable = inventory == ShizukuInventory.Unavailable,
+                    writeRefused = worker.drillWriteRefused(),
+                    channelConnected = gates.channelConnected,
+                    deviceIdle = gates.deviceIdle,
+                    batteryPct = gates.batteryPct,
+                    channelPaired = gates.channelPaired,
+                    channelHeld = gates.channelHeld,
+                    appPid = state.appPid,
                 )
-                channel.withDrillHold { hold, prepareDrop ->
-                    if (hold.current != null || !channel.isConnected()) return@withDrillHold null
-                    results.save(initial)
-                    val disconnect = DrillManifestStore.withArmed(app.filesDir, manifest.id) {
-                        if (!worker.rpcDrillCanArm() ||
-                            action(app, manifest, System.currentTimeMillis()) != DrillManifestAction.START_CYCLE
-                        ) null else prepareDrop {
-                            owner = hold
-                            trial = hold.begin(SystemClock.elapsedRealtime())
-                        }
-                    } ?: return@withDrillHold null
-                    val owned = checkNotNull(trial)
-                    hold.record("arm", owned, owned.armedAt)
-                    try {
-                        disconnect()
-                    } catch (error: Exception) {
-                        DrillHoldRpc.release(worker, hold, owned, "explicit")
-                        return@withDrillHold initial.copy(
-                            outcome = DrillPart2Outcome.DROP_UNCONFIRMED,
-                            reason = "transport_disconnect_failed",
-                        )
-                    }
-                    owned.markDropped(SystemClock.elapsedRealtime())
-                    hold.record("drop", owned, checkNotNull(owned.droppedAt))
-                    DrillHoldRpc.watchRelease(worker, hold, owned)
-                    if (!worker.drillAdbDegraded()) {
-                        DrillHoldRpc.release(worker, hold, owned, "explicit")
-                        return@withDrillHold initial.copy(outcome = DrillPart2Outcome.DROP_UNCONFIRMED)
-                    }
-                    initial.copy(
-                        droppedAtMs = System.currentTimeMillis(),
-                        dropConfirmed = true,
-                    ).also { results.save(it) }
-                }
-            } ?: return null
+                observed = observed.recordSample(sample, state, elapsed, currentBoot)
+                sampled = true
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            return observed.copy(
+                samplingFailure = error.javaClass.simpleName,
+                samplingFailureAtMs = now,
+            )
+        }
 
-            if (cycle.outcome == null) {
-                worker.checkRecovery()
-                val owned = checkNotNull(trial)
-                val dropped = checkNotNull(owned.droppedAt)
-                val droppedAtMs = checkNotNull(cycle.droppedAtMs)
-                var nextSample = dropped
-                while (true) {
-                    val elapsed = SystemClock.elapsedRealtime()
-                    val now = System.currentTimeMillis()
-                    if (now > manifest.windowEnd || elapsed - dropped >= RELEASE_BY_MS) break
-                    if (RpcStopAllSignal.isRaised() || owner?.current !== owned || !channel.isDrillHeld() ||
-                        DrillManifestStore.peek(app.filesDir)?.id != manifest.id
-                    ) {
-                        cycle = cycle.copy(outcome = DrillPart2Outcome.INTERRUPTED)
-                        break
+        if (observed.outcome != null || observed.releasedAtMs != null || RpcStopAllSignal.isRaised()) return observed
+        val deathStartedAt = session.deathStartedAtMs
+        if (sampled && deathStartedAt != null && session.deathPre != null &&
+            state.binderState == ShizukuBinderState.ATTACHED
+        ) {
+            val recovering = observed.copy(
+                releasedAtMs = now,
+                releasedElapsedMs = elapsed,
+                recoveryEvidenceFromMs = deathStartedAt,
+                uncontrolledRelease = true,
+            )
+            val savedRecovery = persist(results, recovering)
+            releaseHold(worker)
+            return afterRelease(worker, savedRecovery)
+        }
+
+        val openDeathAt = observed.deathStartedAtMs
+        if (sampled && openDeathAt != null && observed.deathPre != null &&
+            observed.samples.hasQualifyingSkip(openDeathAt)
+        ) {
+            val qualified = channel.withDrillHold { hold, _ ->
+                val releaseAt = System.currentTimeMillis()
+                if (releaseAt > manifest.windowEnd || RpcStopAllSignal.isRaised() || worker.drillWriteRefused() ||
+                    ShizukuReadiness.assess().binderState != ShizukuBinderState.UNAVAILABLE ||
+                    worker.drillInventory() != ShizukuInventory.Unavailable
+                ) return@withDrillHold null
+                DrillManifestStore.withArmed(app.filesDir, manifest.id) {
+                    val owned = hold.current?.takeIf { it.windowManifestId == manifest.id }
+                    observed.copy(
+                        releasedAtMs = releaseAt,
+                        releasedElapsedMs = SystemClock.elapsedRealtime(),
+                        lastCheckpointAtMs = releaseAt,
+                        recoveryEvidenceFromMs = openDeathAt.takeIf { owned == null },
+                        uncontrolledRelease = owned == null,
+                    ).also {
+                        results.saveBlocking(it)
+                        checkpoint = it
+                        owned?.let { DrillHoldRpc.release(worker, hold, it, "explicit") }
                     }
-                    if (elapsed >= nextSample) {
-                        nextSample = elapsed + SAMPLE_MS
-                        val heal = SelfRestartDiagnostics.read(app)
-                        val sample = DrillPart2Sample(
-                            atMs = now,
-                            elapsedSinceDropMs = elapsed - dropped,
-                            decision = heal.lastDecision,
-                            decisionAtMs = heal.decisionAtMs,
-                            binderState = ShizukuReadiness.assess().binderState,
-                            inventoryUnavailable = worker.drillInventory() == ShizukuInventory.Unavailable,
-                            writeRefused = worker.drillWriteRefused(),
-                        )
-                        cycle = cycle.copy(samples = cycle.samples + sample)
-                        if (cycle.samples.hasQualifyingSkip(droppedAtMs)) {
-                            val released = channel.withDrillHold { hold, _ ->
-                                if (hold.current !== owned || !hold.blocksReconnect() ||
-                                    SystemClock.elapsedRealtime() - dropped >= RELEASE_BY_MS ||
-                                    System.currentTimeMillis() > manifest.windowEnd || worker.drillWriteRefused() ||
-                                    ShizukuReadiness.assess().binderState != ShizukuBinderState.UNAVAILABLE ||
-                                    worker.drillInventory() != ShizukuInventory.Unavailable
-                                ) return@withDrillHold null
-                                DrillManifestStore.withArmed(app.filesDir, manifest.id) {
-                                    cycle.copy(
-                                        releasedAtMs = System.currentTimeMillis(),
-                                        releasedElapsedMs = SystemClock.elapsedRealtime(),
-                                    ).also {
-                                        results.saveBlocking(it)
-                                        DrillHoldRpc.release(worker, hold, owned, "explicit")
-                                    }
-                                }
-                            }
-                            if (released != null) return released
-                        }
-                        results.save(cycle)
-                    }
-                    delay(CONTROL_POLL_MS)
                 }
             }
-            cycle = cycle.copy(outcome = cycle.outcome ?: DrillPart2Outcome.NO_NATURAL_DEATH)
-            trial?.let { owned ->
-                channel.withDrillHold { hold, _ -> DrillHoldRpc.release(worker, hold, owned, "explicit") }
+            if (qualified != null) {
+                worker.checkRecovery()
+                return afterRelease(worker, qualified)
             }
-            return cycle.copy(cycleEndedElapsedMs = SystemClock.elapsedRealtime()).also { results.save(it) }
-        } finally {
-            val owned = trial
-            if (owned != null) withContext(NonCancellable) {
-                channel.withDrillHold { hold, _ -> DrillHoldRpc.release(worker, hold, owned, "explicit") }
+        }
+
+        val canArm = gates.channelPaired && gates.channelConnected && !gates.channelHeld &&
+            manifest.canFire(now, gates.batteryPct, gates.deviceIdle) &&
+            (state.binderState == ShizukuBinderState.UNAVAILABLE ||
+                (observed.deathStartedAtMs == null && state.binderState == ShizukuBinderState.ATTACHED &&
+                    state.serverIdentity is ShizukuServerIdentity.Present)) &&
+            worker.rpcDrillCanArm()
+        if (maintenancePass && canArm) {
+            // Publish the sample before making the active intervention.
+            observed = armHold(app, worker, manifest, persist(results, observed))
+        } else if (!maintenancePass &&
+            ((canArm && (sampled || session.gates != gates)) ||
+                (sampled && state.binderState == ShizukuBinderState.UNAVAILABLE))
+        ) {
+            // Let normal maintenance refresh inventory/diagnostics and perform any arming under its mutex.
+            worker.checkRecovery()
+        }
+        return observed
+    }
+
+    private suspend fun armHold(
+        app: Context,
+        worker: McpMaintenance,
+        manifest: DrillManifest,
+        session: DrillPart2Result,
+    ): DrillPart2Result = worker.rpcAdbChannel.withDrillHold { hold, prepareDrop ->
+        if (hold.current != null) return@withDrillHold session
+        val channel = worker.rpcAdbChannel
+        val disconnect = DrillManifestStore.withArmed(app.filesDir, manifest.id) {
+            val gates = readGates(app, worker)
+            val state = observeState(worker.drillInventory())
+            val allowedBinderState = when (state.binderState) {
+                ShizukuBinderState.UNAVAILABLE -> session.deathStartedAtMs != null
+                ShizukuBinderState.ATTACHED ->
+                    session.deathStartedAtMs == null && state.serverIdentity is ShizukuServerIdentity.Present
+                ShizukuBinderState.RECEIVED -> false
+            }
+            if (!allowedBinderState || !gates.channelPaired || !gates.channelConnected ||
+                !manifest.canFire(System.currentTimeMillis(), gates.batteryPct, gates.deviceIdle) ||
+                RpcStopAllSignal.isRaised() || !worker.rpcDrillCanArm()
+            ) null else prepareDrop {
+                hold.begin(SystemClock.elapsedRealtime(), manifest.id)
+            }
+        } ?: return@withDrillHold session
+        val owned = checkNotNull(hold.current)
+        withContext(NonCancellable) {
+            try {
+                hold.record("arm", owned, owned.armedAt)
+                disconnect()
+                val droppedElapsed = SystemClock.elapsedRealtime()
+                owned.markDropped(droppedElapsed)
+                hold.record("drop", owned, droppedElapsed)
+                DrillHoldRpc.watchRelease(worker, hold, owned)
+                worker.checkRecovery()
+                session.copy(
+                    droppedAtMs = session.droppedAtMs ?: System.currentTimeMillis(),
+                    dropConfirmed = session.dropConfirmed || worker.drillAdbDegraded(),
+                    gates = session.gates?.copy(channelConnected = channel.isConnected(), channelHeld = channel.isDrillHeld()),
+                )
+            } catch (error: Exception) {
+                DrillHoldRpc.release(worker, hold, owned, "explicit")
+                session.copy(
+                    samplingFailure = "hold_arm:${error.javaClass.simpleName}",
+                    samplingFailureAtMs = System.currentTimeMillis(),
+                )
             }
         }
     }
 
+    private fun afterRelease(worker: McpMaintenance, session: DrillPart2Result): DrillPart2Result {
+        val channel = worker.rpcAdbChannel
+        return session.copy(gates = session.gates?.copy(
+            channelConnected = channel.isConnected(),
+            channelHeld = channel.isDrillHeld(),
+        ))
+    }
+
+    private suspend fun releaseHold(worker: McpMaintenance): Unit = withContext(NonCancellable) {
+        val channel = worker.rpcAdbChannel
+        if (channel.isDrillHeld()) channel.withDrillHold { hold, _ ->
+            hold.current?.takeIf { it.windowManifestId != null }?.let {
+                DrillHoldRpc.release(worker, hold, it, "explicit")
+            }
+        }
+    }
+
+    private suspend fun persist(results: DrillPart2Results, session: DrillPart2Result): DrillPart2Result {
+        val saved = session.copy(lastCheckpointAtMs = System.currentTimeMillis())
+        results.save(saved)
+        checkpoint = saved
+        return saved
+    }
+
+    /** One recovery poll. Keeping it bounded lets us continue sampling and persist maintenance passes. */
     private suspend fun observeRecovery(
         app: Context,
         worker: McpMaintenance,
         results: DrillPart2Results,
         firing: DrillPart2Result,
-    ) {
+    ): DrillPart2Result {
+        val now = System.currentTimeMillis()
+        val elapsed = SystemClock.elapsedRealtime()
         val releasedAt = checkNotNull(firing.releasedAtMs)
         val releasedElapsed = checkNotNull(firing.releasedElapsedMs)
-        val pre = checkNotNull(firing.pre)
         val sameBoot = firing.bootCount?.let { it == bootCount(app) } == true
-        while (true) {
-            val elapsed = SystemClock.elapsedRealtime()
-            val now = System.currentTimeMillis()
-            val expired = if (sameBoot) elapsed - releasedElapsed >= RECOVERY_MS
-                else now !in releasedAt..(releasedAt + RECOVERY_MS)
-            val post = observeState(worker)
-            if (post.binderState == ShizukuBinderState.ATTACHED || expired) {
-                val evidenceUntil = minOf(now, releasedAt + RECOVERY_MS)
-                val evidence = results.readRecoveryEvidence(releasedAt, evidenceUntil, firing.manifestId)
-                val outcome = classifyDrillPart2Path(pre, post, evidence.reacceptedAtMs, releasedAt, evidenceUntil)
-                if (outcome != DrillPart2Outcome.FAILED || expired) {
-                    results.finish(firing.copy(
-                        post = post,
-                        outcome = outcome,
-                        reason = if (outcome == DrillPart2Outcome.FAILED) "recovery_deadline" else null,
-                        reacceptedAtMs = evidence.reacceptedAtMs,
-                        dispatchCount = evidence.dispatchCount,
-                    ))
-                    DrillManifestStore.consume(app.filesDir, firing.manifestId)
-                    return
-                }
-            }
-            delay(CONTROL_POLL_MS)
+        val expired = if (sameBoot) elapsed - releasedElapsed >= RECOVERY_MS
+            else now !in releasedAt..(releasedAt + RECOVERY_MS)
+        val post = observeState(worker.drillInventory())
+        if (post.binderState != ShizukuBinderState.ATTACHED && !expired) return firing
+        val evidenceUntil = minOf(now, releasedAt + RECOVERY_MS)
+        val evidenceFrom = firing.recoveryEvidenceFromMs ?: releasedAt
+        val evidence = results.readRecoveryEvidence(evidenceFrom, evidenceUntil, firing.manifestId)
+        val recovered = firing.withRecovery(post, evidence, evidenceFrom, evidenceUntil)
+        return when {
+            recovered.outcome != DrillPart2Outcome.FAILED -> recovered
+            expired -> recovered.copy(reason = "recovery_deadline")
+            else -> firing
         }
     }
 
-    private fun observeState(worker: McpMaintenance): DrillPart2State = DrillPart2State(
-        serverIdentity = when (val inventory = worker.drillInventory()) {
+    private fun observeState(inventory: ShizukuInventory?): DrillPart2State = DrillPart2State(
+        serverIdentity = when (inventory) {
             is ShizukuInventory.One -> inventory.identity
             ShizukuInventory.Absent -> ShizukuServerIdentity.Absent
             else -> null
@@ -281,13 +383,16 @@ internal object DrillPart2 {
         binderState = ShizukuReadiness.assess().binderState,
     )
 
-    private fun action(app: Context, manifest: DrillManifest, now: Long): DrillManifestAction {
-        if (now !in manifest.windowStart..manifest.windowEnd) return manifest.nextAction(now, -1, false)
-        val battery = app.getSystemService(BatteryManager::class.java)
-            ?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
-        val idle = manifest.requireIdle &&
-            app.getSystemService(PowerManager::class.java)?.isDeviceIdleMode == true
-        return manifest.nextAction(now, battery, idle)
+    private fun readGates(app: Context, worker: McpMaintenance): DrillPart2Gates {
+        val channel = worker.rpcAdbChannel
+        return DrillPart2Gates(
+            channelPaired = channel.paired,
+            channelConnected = channel.isConnected(),
+            channelHeld = channel.isDrillHeld(),
+            deviceIdle = app.getSystemService(PowerManager::class.java)?.isDeviceIdleMode == true,
+            batteryPct = app.getSystemService(BatteryManager::class.java)
+                ?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1,
+        )
     }
 
     private fun bootCount(app: Context): Int? =

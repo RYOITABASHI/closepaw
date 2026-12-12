@@ -15,7 +15,32 @@ import org.json.JSONObject
 
 internal enum class DrillPart2Outcome {
     REACCEPTANCE, REGENERATION, FAILED, NO_NATURAL_DEATH, NO_NATURAL_DEATH_IN_WINDOW,
-    INTERRUPTED, DROP_UNCONFIRMED,
+    INTERRUPTED, DROP_UNCONFIRMED, DEATH_OBSERVED_UNQUALIFIED,
+}
+
+internal data class DrillPart2Gates(
+    val channelPaired: Boolean,
+    val channelConnected: Boolean,
+    val channelHeld: Boolean,
+    val deviceIdle: Boolean,
+    val batteryPct: Int,
+) {
+    fun encode() = JSONObject()
+        .put("channel_paired", channelPaired)
+        .put("channel_connected", channelConnected)
+        .put("channel_held", channelHeld)
+        .put("device_idle", deviceIdle)
+        .put("battery_pct", batteryPct)
+
+    companion object {
+        fun decode(json: JSONObject) = DrillPart2Gates(
+            channelPaired = json.getBoolean("channel_paired"),
+            channelConnected = json.getBoolean("channel_connected"),
+            channelHeld = json.getBoolean("channel_held"),
+            deviceIdle = json.getBoolean("device_idle"),
+            batteryPct = json.getInt("battery_pct"),
+        )
+    }
 }
 
 internal data class DrillPart2State(
@@ -55,6 +80,12 @@ internal data class DrillPart2Sample(
     val binderState: ShizukuBinderState,
     val inventoryUnavailable: Boolean,
     val writeRefused: Boolean,
+    val channelConnected: Boolean? = null,
+    val deviceIdle: Boolean? = null,
+    val batteryPct: Int? = null,
+    val channelPaired: Boolean? = null,
+    val channelHeld: Boolean? = null,
+    val appPid: Int? = null,
 ) {
     fun encode() = JSONObject()
         .put("at_ms", atMs)
@@ -64,6 +95,12 @@ internal data class DrillPart2Sample(
         .put("binder_state", binderState.name)
         .put("inventory_unavailable", inventoryUnavailable)
         .put("write_refused", writeRefused)
+        .put("channel_connected", channelConnected ?: JSONObject.NULL)
+        .put("device_idle", deviceIdle ?: JSONObject.NULL)
+        .put("battery_pct", batteryPct ?: JSONObject.NULL)
+        .put("channel_paired", channelPaired ?: JSONObject.NULL)
+        .put("channel_held", channelHeld ?: JSONObject.NULL)
+        .put("app_pid", appPid ?: JSONObject.NULL)
 
     companion object {
         fun decode(json: JSONObject) = DrillPart2Sample(
@@ -74,6 +111,31 @@ internal data class DrillPart2Sample(
             binderState = ShizukuBinderState.valueOf(json.getString("binder_state")),
             inventoryUnavailable = json.getBoolean("inventory_unavailable"),
             writeRefused = json.getBoolean("write_refused"),
+            channelConnected = json.booleanOrNull("channel_connected"),
+            deviceIdle = json.booleanOrNull("device_idle"),
+            batteryPct = json.intOrNull("battery_pct"),
+            channelPaired = json.booleanOrNull("channel_paired"),
+            channelHeld = json.booleanOrNull("channel_held"),
+            appPid = json.intOrNull("app_pid"),
+        )
+    }
+}
+
+internal data class DrillPart2DeathStretch(
+    val startedAtMs: Long,
+    val endedAtMs: Long,
+    val pre: DrillPart2State?,
+) {
+    fun encode() = JSONObject()
+        .put("started_at_ms", startedAtMs)
+        .put("ended_at_ms", endedAtMs)
+        .put("pre", pre?.encode() ?: JSONObject.NULL)
+
+    companion object {
+        fun decode(json: JSONObject) = DrillPart2DeathStretch(
+            startedAtMs = json.getLong("started_at_ms"),
+            endedAtMs = json.getLong("ended_at_ms"),
+            pre = json.optJSONObject("pre")?.let(DrillPart2State::decode),
         )
     }
 }
@@ -95,6 +157,21 @@ internal data class DrillPart2Result(
     val priorCycles: List<DrillPart2Result> = emptyList(),
     val cycleEndedElapsedMs: Long? = null,
     val dropConfirmed: Boolean = false,
+    val observationSession: Boolean = false,
+    val uncontrolledRelease: Boolean = false,
+    val gates: DrillPart2Gates? = null,
+    val lastPassAtMs: Long? = null,
+    val lastCheckpointAtMs: Long? = null,
+    val lastSampleElapsedMs: Long? = null,
+    val samplingFailure: String? = null,
+    val samplingFailureAtMs: Long? = null,
+    val sessionBootCount: Int? = null,
+    val deathStartedAtMs: Long? = null,
+    val deathStartedElapsedMs: Long? = null,
+    val deathPre: DrillPart2State? = null,
+    val deathPreUnknown: Boolean = false,
+    val recoveryEvidenceFromMs: Long? = null,
+    val closedDeathStretches: List<DrillPart2DeathStretch> = emptyList(),
 ) {
     fun encode(): JSONObject = JSONObject()
         .put("manifest_id", manifestId)
@@ -115,8 +192,41 @@ internal data class DrillPart2Result(
         .put("drop_confirmed", dropConfirmed)
         .put("local_adb_state", if (dropConfirmed) "DEGRADED" else JSONObject.NULL)
         .put("paired", if (dropConfirmed) true else JSONObject.NULL)
+        .put("observation_session", observationSession)
+        .put("uncontrolled_release", uncontrolledRelease)
+        .put("gates", gates?.encode() ?: JSONObject.NULL)
+        .put("last_pass_at_ms", lastPassAtMs ?: JSONObject.NULL)
+        .put("last_checkpoint_at_ms", lastCheckpointAtMs ?: JSONObject.NULL)
+        .put("last_sample_elapsed_ms", lastSampleElapsedMs ?: JSONObject.NULL)
+        .put("sampling_failure", samplingFailure ?: JSONObject.NULL)
+        .put("sampling_failure_at_ms", samplingFailureAtMs ?: JSONObject.NULL)
+        .put("session_boot_count", sessionBootCount ?: JSONObject.NULL)
+        .put("death_started_at_ms", deathStartedAtMs ?: JSONObject.NULL)
+        .put("death_started_elapsed_ms", deathStartedElapsedMs ?: JSONObject.NULL)
+        .put("death_pre", deathPre?.encode() ?: JSONObject.NULL)
+        .put("death_pre_unknown", deathPreUnknown)
+        .put("recovery_evidence_from_ms", recoveryEvidenceFromMs ?: JSONObject.NULL)
+        .put("closed_death_stretches", JSONArray(closedDeathStretches.map(DrillPart2DeathStretch::encode)))
 
     companion object {
+        fun resume(manifestId: String, nowMs: Long, checkpoint: DrillPart2Result?): DrillPart2Result {
+            val previous = checkpoint?.takeIf { it.manifestId == manifestId }
+            if (previous?.observationSession == true) return previous
+            val priorCycles = previous?.let {
+                it.priorCycles + it.copy(
+                    priorCycles = emptyList(),
+                    outcome = it.outcome ?: DrillPart2Outcome.INTERRUPTED,
+                )
+            }.orEmpty()
+            return DrillPart2Result(
+                manifestId = manifestId,
+                startedAtMs = nowMs,
+                pre = null,
+                priorCycles = priorCycles,
+                observationSession = true,
+            )
+        }
+
         fun decode(json: JSONObject): DrillPart2Result {
             val samples = json.getJSONArray("samples")
             return DrillPart2Result(
@@ -137,6 +247,23 @@ internal data class DrillPart2Result(
                 dropConfirmed = json.optBoolean("drop_confirmed"),
                 priorCycles = json.optJSONArray("prior_cycles")?.let { cycles ->
                     List(cycles.length()) { decode(cycles.getJSONObject(it)) }
+                }.orEmpty(),
+                observationSession = json.optBoolean("observation_session"),
+                uncontrolledRelease = json.optBoolean("uncontrolled_release"),
+                gates = json.optJSONObject("gates")?.let(DrillPart2Gates::decode),
+                lastPassAtMs = json.longOrNull("last_pass_at_ms"),
+                lastCheckpointAtMs = json.longOrNull("last_checkpoint_at_ms"),
+                lastSampleElapsedMs = json.longOrNull("last_sample_elapsed_ms"),
+                samplingFailure = json.stringOrNull("sampling_failure"),
+                samplingFailureAtMs = json.longOrNull("sampling_failure_at_ms"),
+                sessionBootCount = json.intOrNull("session_boot_count"),
+                deathStartedAtMs = json.longOrNull("death_started_at_ms"),
+                deathStartedElapsedMs = json.longOrNull("death_started_elapsed_ms"),
+                deathPre = json.optJSONObject("death_pre")?.let(DrillPart2State::decode),
+                deathPreUnknown = json.optBoolean("death_pre_unknown"),
+                recoveryEvidenceFromMs = json.longOrNull("recovery_evidence_from_ms"),
+                closedDeathStretches = json.optJSONArray("closed_death_stretches")?.let { stretches ->
+                    List(stretches.length()) { DrillPart2DeathStretch.decode(stretches.getJSONObject(it)) }
                 }.orEmpty(),
             )
         }
@@ -244,11 +371,12 @@ internal class DrillPart2Results(context: Context) {
         private const val RESULT = "drill-part2-result.json"
         private val fileLock = Any()
 
-        fun hasFiringCheckpoint(filesDir: File): Boolean = synchronized(fileLock) {
+        fun hasFiringCheckpoint(filesDir: File, manifestId: String?): Boolean = synchronized(fileLock) {
+            if (manifestId == null) return@synchronized false
             val pending = readJson(AtomicFile(File(filesDir, PENDING))) ?: return@synchronized false
-            !pending.isNull("released_at_ms") &&
+            pending.optString("manifest_id") == manifestId && !pending.isNull("released_at_ms") &&
                 readJson(AtomicFile(File(filesDir, RESULT)))?.optString("manifest_id") !=
-                pending.optString("manifest_id")
+                manifestId
         }
 
         fun readLast(filesDir: File): JSONObject? = synchronized(fileLock) {
@@ -289,9 +417,13 @@ internal suspend fun recordDrillReacceptance(app: Context, identity: ShizukuServ
         return
     }
     trial ?: return
-    val releasedAtMs = trial.releasedAtMs ?: return
+    if (trial.observationSession && trial.outcome != null) return
+    val evidenceFromMs = trial.recoveryEvidenceFromMs
+        ?: trial.releasedAtMs
+        ?: trial.deathStartedAtMs?.takeIf { trial.deathPre != null }
+        ?: return
     val now = System.currentTimeMillis()
-    if (now < releasedAtMs) return
+    if (now < evidenceFromMs) return
     EventJournal { File(app.filesDir, HEAL_EVENTS) }.append(
         JSONObject()
             .put("event", REACCEPTED)
@@ -305,3 +437,4 @@ internal suspend fun recordDrillReacceptance(app: Context, identity: ShizukuServ
 private fun JSONObject.stringOrNull(name: String) = if (isNull(name)) null else getString(name)
 private fun JSONObject.longOrNull(name: String) = if (isNull(name)) null else getLong(name)
 private fun JSONObject.intOrNull(name: String) = if (isNull(name)) null else getInt(name)
+private fun JSONObject.booleanOrNull(name: String) = if (isNull(name)) null else getBoolean(name)
