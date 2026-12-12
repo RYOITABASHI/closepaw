@@ -64,7 +64,14 @@ fun interface RpcEnrollmentTransport {
 
 class OkHttpRpcEnrollmentTransport(private val endpoint: RpcEndpoint) : RpcEnrollmentTransport {
     override suspend fun exchange(request: RpcEnrollmentRequest): RpcEnrollmentResponse {
-        val client = rpcTls(endpoint.caCertificate()).clientBuilder().build()
+        // Enrollment runs over TLS 1.2: the receiver (OpenSSL 3.6) aborts the
+        // cert-less TLS 1.3 handshake from this client with a TLS
+        // internal_error alert (measured 2026-12-12, builds 267/268), while
+        // cert-less 1.3 handshakes from other stacks succeed and the
+        // authenticated channel's 1.3 handshake works. The receiver accepts
+        // TLS 1.2 (its minimum), so enrollment takes the interoperable path.
+        val client = rpcTls(endpoint.caCertificate(), protocol = "TLSv1.2")
+            .clientBuilder(okhttp3.TlsVersion.TLS_1_2).build()
         val url = endpoint.httpsUrl().resolve("/v1/device-enrollment")!!
         val call = client.newCall(Request.Builder().url(url)
             .post(RPC_JSON.encodeToString(request).toRequestBody("application/json".toMediaType())).build())
@@ -73,12 +80,19 @@ class OkHttpRpcEnrollmentTransport(private val endpoint: RpcEndpoint) : RpcEnrol
                 continuation.invokeOnCancellation { call.cancel() }
                 call.enqueue(object : Callback {
                     override fun onFailure(call: Call, e: java.io.IOException) {
+                        android.util.Log.w("ClosePawMcpAudit", "rpc enroll https failed (diag): " +
+                            generateSequence(e as Throwable) { it.cause }.take(5)
+                                .joinToString(" <- ") { "${it.javaClass.simpleName}: ${it.message?.take(160)}" })
                         continuation.resumeWithException(IllegalStateException("Enrollment HTTPS failed"))
                     }
 
                     override fun onResponse(call: Call, response: Response) {
                         try {
                             val result = response.use {
+                                if (!it.isSuccessful) {
+                                    android.util.Log.w("ClosePawMcpAudit",
+                                        "rpc enroll rejected (diag): http=${it.code}")
+                                }
                                 check(it.isSuccessful) { "Enrollment exchange rejected" }
                                 val source = checkNotNull(it.body).source()
                                 check(!source.request(RPC_MAX_MESSAGE_BYTES + 1L))
@@ -134,6 +148,7 @@ class RpcEnrollment(context: Context) {
                 val signatures = app.packageManager.getPackageInfo(app.packageName,
                     PackageManager.GET_SIGNING_CERTIFICATES).signingInfo?.apkContentsSigners.orEmpty()
                 check(signatures.isNotEmpty())
+                android.util.Log.w("ClosePawMcpAudit", "rpc enroll exchange starting (diag)")
                 val response = withTimeout(30_000) {
                     transport.exchange(RpcEnrollmentRequest(registrationToken, encoder.encodeToString(csr.encoded),
                         Build.MODEL, Build.VERSION.SDK_INT, app.packageName,

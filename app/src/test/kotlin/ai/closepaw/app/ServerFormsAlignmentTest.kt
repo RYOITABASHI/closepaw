@@ -201,7 +201,7 @@ class ServerFormsAlignmentTest {
             pidof() {
               case "§1" in adbd) echo 25359; return 0;; esac
               r=; for f in "§FX"/proc/[0-9]*/cmdline; do
-                a=§(tr '\000' '\n' < "§f" | head -n 1); [ "§a" = "§1" ] && { q=§{f%/cmdline}; r="§r §{q##*/}"; }
+                a=§(head -c 8192 "§f" 2>/dev/null | tr '\000' '\n' | head -n 1); [ "§a" = "§1" ] && { q=§{f%/cmdline}; r="§r §{q##*/}"; }
               done
               [ -n "§r" ] || return 1; echo §r
             }

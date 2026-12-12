@@ -31,5 +31,11 @@
     <string name="rpc_identity_key_version">Key version: %1$d</string>
     <string name="rpc_identity_expires">Certificate expires: %1$s</string>
     <string name="rpc_identity_endpoint">Endpoint: %1$s</string>
-    <string name="rpc_enrolled_note">Enrollment is one-time: the identity cannot be replaced or reset from this screen.</string>
+    <string name="rpc_enrolled_note">The enrolled identity is used for every RPC connection. If it stops being accepted, remove it below and enroll again.</string>
+    <string name="rpc_remove_identity_title">Remove identity</string>
+    <string name="rpc_remove_identity_note">Deletes the enrolled certificate and key from this phone so you can enroll again. The endpoint and CA certificate stay saved. The RPC channel stops working until you enroll again.</string>
+    <string name="rpc_remove_identity_button">Remove identity</string>
+    <string name="rpc_remove_identity_confirm">Remove this identity?</string>
+    <string name="rpc_remove_identity_action">Remove</string>
+    <string name="rpc_identity_removed">Identity removed. Enroll again to reactivate the channel.</string>
 </resources>
