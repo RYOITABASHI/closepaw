@@ -48,12 +48,12 @@ fi
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
-printf 'release-build: building Play upload AAB with ./gradlew clean bundleRelease\n'
-./gradlew clean bundleRelease
+printf 'release-build: building Play upload AAB with ./gradlew clean bundleProductionRelease\n'
+./gradlew clean bundleProductionRelease
 
-aab_path="$repo_root/app/build/outputs/bundle/release/app-release.aab"
+aab_path="$repo_root/app/build/outputs/bundle/productionRelease/app-production-release.aab"
 if [[ ! -f "$aab_path" ]]; then
-  mapfile -t aab_candidates < <(find "$repo_root/app/build/outputs/bundle/release" -type f -name '*.aab' | sort)
+  mapfile -t aab_candidates < <(find "$repo_root/app/build/outputs/bundle/productionRelease" -type f -name '*.aab' | sort)
   if [[ "${#aab_candidates[@]}" -ne 1 ]]; then
     fail "expected one release AAB, found ${#aab_candidates[@]}"
   fi
