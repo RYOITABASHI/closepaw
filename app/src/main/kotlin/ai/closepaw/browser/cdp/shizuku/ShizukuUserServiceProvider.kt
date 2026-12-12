@@ -322,7 +322,8 @@ class ShizukuUserServiceProvider internal constructor(
         // bypass token gating entirely. v5 adds adbKeysReadStatus() for the pair-once cache
         // EACCES-vs-missing distinction; without the bump, a v4 stub would 404-style fail
         // the new transaction and the cache would silently degrade.
-        const val USER_SERVICE_VERSION = 5
+        // v6 appends the dedicated readLogcat transaction.
+        const val USER_SERVICE_VERSION = 6
         const val DEFAULT_PROCESS_SUFFIX = "chrome_devtools"
         const val DEFAULT_BIND_TIMEOUT_MS = 10_000L
     }

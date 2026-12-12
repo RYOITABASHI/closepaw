@@ -173,7 +173,7 @@ internal object McpServerController {
             .also { brainSessions = it }
         brains.updateBackend(backend)
         backend.brainStopHandler = brains::stop
-        val deviceOps = McpDeviceOps(app) { line -> Log.i(AUDIT_TAG, line) }
+        val deviceOps = McpDeviceOps(app, worker::obtainLogcatService) { line -> Log.i(AUDIT_TAG, line) }
         val coordinatorOps by lazy { CoordinatorOperationTools(worker.coordinatorJournal, worker::duplicateAdjudicationLive, worker::checkRecovery) }
         val h = McpHandler(
             expectedToken = { token },

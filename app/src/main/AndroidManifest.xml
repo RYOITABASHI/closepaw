@@ -13,7 +13,6 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- MCP degraded mode: declarations only; each takes effect after an adb pm grant -->
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
-    <uses-permission android:name="android.permission.READ_LOGS" />
 
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />

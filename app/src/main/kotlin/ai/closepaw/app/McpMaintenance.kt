@@ -1,6 +1,7 @@
 package ai.closepaw.app
 
 import ai.closepaw.adb.AdbShellChannel
+import ai.closepaw.browser.cdp.shizuku.IChromeDevtoolsUserService
 import ai.closepaw.browser.cdp.shizuku.ShizukuUserServiceProvider
 import ai.closepaw.browser.cdp.shizuku.UserServiceTransport
 import ai.closepaw.browser.cdp.wireless.AdbWirelessManager
@@ -48,7 +49,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
-import android.content.pm.PackageManager
 import android.os.PowerManager
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
@@ -178,11 +178,17 @@ internal class McpMaintenance(
     private val deviceOps = McpDeviceOps(app) { Log.i(TAG, it) }
 
     /**
-     * Trust-repair stack, built lazily: constructing the provider does not
+     * Shared MCP logcat and trust-repair provider. Constructing it does not
      * bind anything, and the Shizuku user service is only obtained inside an
-     * actual repair attempt (the binder provider runs per binder call).
+     * actual call to either operation.
      */
-    private val userServiceProvider by lazy { ShizukuUserServiceProvider(app) }
+    private val userServiceProvider = ShizukuUserServiceProvider(app)
+
+    suspend fun obtainLogcatService(): IChromeDevtoolsUserService? {
+        if (!shizuku.isAvailable() || !shizuku.hasPermission()) return null
+        return (userServiceProvider.obtain() as? UserServiceTransport)?.binder
+    }
+
     private val adbTrustRepair by lazy {
         AdbTrustRepair(
             app = app,
@@ -253,7 +259,6 @@ internal class McpMaintenance(
         put("lastHealAtMs", heal?.atMs?.let(::JsonPrimitive) ?: JsonNull)
         put("lastHeal", heal?.detail?.let(::JsonPrimitive) ?: JsonNull)
         put("writeSecureSettingsGranted", app.canWriteSecureSettings())
-        put("readLogsGranted", app.checkSelfPermission(android.Manifest.permission.READ_LOGS) == PackageManager.PERMISSION_GRANTED)
         val batteryExempt = try {
             app.getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(app.packageName)
         } catch (e: Exception) {
@@ -307,6 +312,7 @@ internal class McpMaintenance(
             shizuku.removeBinderReceivedListener(shizukuBinderReceivedListener)
         } finally {
             scope.cancel()
+            userServiceProvider.close()
         }
     }
 
@@ -635,24 +641,19 @@ internal class McpMaintenance(
         val command = DeathWitnessPlan.buildLogcatSpoolCommand(
             System.currentTimeMillis(), deathWitnessStore.spoolSampledAtMs(),
         )
-        val preferred = preferredShellSurface()
-        val preferredOutput = preferred?.let { execOnSurface(it, command, DEATH_LOGCAT_TIMEOUT_MS) }
-        val output = preferredOutput
-            ?: if (preferred == WatchdogSurface.SHIZUKU && channel.isConnected()) {
-                execOnSurface(WatchdogSurface.CHANNEL, command, DEATH_LOGCAT_TIMEOUT_MS)
-                    ?: readLogcatWithAppGrant(command)
-            } else {
-                readLogcatWithAppGrant(command)
-            }
-        if (output == null) return "unavailable"
-        val spool = deathWitnessStore.appendLogcatSpool(output, System.currentTimeMillis())
-        // A binder listener may have frozen the W-3 snapshot before this sample arrived.
-        // Backfill its pre-death interval before the more expensive post-death harvest.
-        for (snapshot in deathWitnessStore.pendingSnapshots()) {
-            val refreshed = DeathWitnessPlan.refreshFromSpool(snapshot, spool)
-            if (refreshed != snapshot) deathWitnessStore.saveSnapshot(refreshed)
-        }
-        return "recorded"
+        return sampleDeathLogcatSpool(
+            preferred = preferredShellSurface(),
+            channelConnected = { channel.isConnected() },
+            read = { execOnSurface(it, command, DEATH_LOGCAT_TIMEOUT_MS) },
+            record = { output ->
+                val spool = deathWitnessStore.appendLogcatSpool(output, System.currentTimeMillis())
+                // A binder listener may have frozen the snapshot before this sample arrived.
+                for (snapshot in deathWitnessStore.pendingSnapshots()) {
+                    val refreshed = DeathWitnessPlan.refreshFromSpool(snapshot, spool)
+                    if (refreshed != snapshot) deathWitnessStore.saveSnapshot(refreshed)
+                }
+            },
+        )
     }
 
     /** Item 7: rolling, key-material-free adb host history (needs a shell; throttled to 60 s). */
@@ -673,19 +674,6 @@ internal class McpMaintenance(
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "Death witness adb host spool failed: ${e.javaClass.simpleName}")
-        }
-    }
-
-    private fun readLogcatWithAppGrant(command: String): String? {
-        if (app.checkSelfPermission(android.Manifest.permission.READ_LOGS) != PackageManager.PERMISSION_GRANTED) {
-            return null
-        }
-        val process = ProcessBuilder("/system/bin/sh", "-c", command).redirectErrorStream(true).start()
-        return try {
-            val output = process.inputStream.bufferedReader().use { it.readText() }
-            output.takeIf { process.waitFor() == 0 }
-        } finally {
-            process.destroy()
         }
     }
 
@@ -2380,3 +2368,21 @@ internal fun accessibilitySettingOn(app: Context): Boolean =
     AccessibilityServiceSetting.containsAgent(
         Settings.Secure.getString(app.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES),
     )
+
+internal suspend fun sampleDeathLogcatSpool(
+    preferred: WatchdogSurface?,
+    channelConnected: () -> Boolean,
+    read: suspend (WatchdogSurface) -> String?,
+    record: (String) -> Unit,
+): String {
+    val surface = preferred ?: return "unavailable"
+    val output = read(surface)
+        ?: if (surface == WatchdogSurface.SHIZUKU && channelConnected()) {
+            read(WatchdogSurface.CHANNEL)
+        } else {
+            null
+        }
+    if (output == null) return "unavailable"
+    record(output)
+    return "recorded"
+}

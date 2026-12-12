@@ -26,17 +26,27 @@ class RpcLocalAuthRetryTest {
         assertFalse(retry.isDue(lifecycle.state, RpcCredentialState.ENROLLED, 120_501L))
     }
 
-    @Test fun serverRejectionDoesNotReuseAnEarlierLocalRetryDeadline() {
+    @Test fun serverRejectionArmsAFreshLocalRetryDeadline() {
         val lifecycle = RpcLifecycle(RpcState.CONNECTING)
         val retry = RpcLocalAuthRetry()
         lifecycle.move(retry.onBuildFailure(hasBuiltClientAuth = true, nowMs = 500L))
 
         lifecycle.move(RpcLifecycleEvent.EXPLICIT_RETRY)
         retry.clear()
+        // A transport-level auth rejection parks the manager; the manager
+        // arms a fresh deadline on entry into the park (onParked), it does
+        // not reuse the earlier build-failure deadline.
         lifecycle.move(rpcAuthFailureEvent(userUnlocked = true, credentialState = RpcCredentialState.ENROLLED))
+        retry.onParked(nowMs = 10_000L)
 
         assertEquals(RpcState.AUTH_BLOCKED, lifecycle.state)
-        assertFalse(retry.isDue(lifecycle.state, RpcCredentialState.ENROLLED, 600_000L))
+        assertFalse(retry.isDue(lifecycle.state, RpcCredentialState.ENROLLED, 129_999L))
+        assertFalse(retry.isDue(lifecycle.state, RpcCredentialState.EXPIRED, 130_000L))
+        assertTrue(retry.isDue(lifecycle.state, RpcCredentialState.ENROLLED, 130_000L))
+        if (retry.isDue(lifecycle.state, RpcCredentialState.ENROLLED, 130_000L)) {
+            lifecycle.move(RpcLifecycleEvent.EXPLICIT_RETRY)
+        }
+        assertEquals(RpcState.CONNECTING, lifecycle.state)
     }
 
     @Test fun localFailuresBackOffUntilClientAuthHasBeenBuilt() {

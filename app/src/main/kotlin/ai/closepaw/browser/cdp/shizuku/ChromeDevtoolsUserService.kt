@@ -48,6 +48,14 @@ class ChromeDevtoolsUserService() : IChromeDevtoolsUserService.Stub() {
     @Suppress("UNUSED_PARAMETER")
     constructor(context: Any?) : this()
 
+    override fun readLogcat(
+        packageName: String?,
+        pid: Int,
+        maxLines: Int,
+        regexFilter: String?,
+        timeoutMs: Int,
+    ): String = readBoundedLogcat(packageName, pid, maxLines, regexFilter, timeoutMs)
+
     override fun exchange(request: ByteArray, timeoutMs: Int): ByteArray {
         require(request.isNotEmpty()) { "request must not be empty" }
         val timeout = timeoutMs.coerceAtLeast(1)

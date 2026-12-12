@@ -102,13 +102,6 @@ class McpTypedOpPolicyTest {
     }
 
     @Test
-    fun missingReadLogsGrantReturnsSkipNote() {
-        assertEquals("read_logs_not_granted: logcat not executed; READ_LOGS grant required",
-            readLogsNotGrantedNote(false))
-        assertNull(readLogsNotGrantedNote(true))
-    }
-
-    @Test
     fun processReturnsExitCodeAndStdout() {
         assumeTrue(File("/bin/sh").exists())
         val result = execProcess(arrayOf("/bin/sh", "-c", "printf 'a\\nb\\n'"),

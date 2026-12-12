@@ -27,7 +27,7 @@ internal sealed interface ShizukuInventory {
             for pid in §pids; do
               case "§pid" in ''|0|*[!0-9]*) echo UNKNOWN; exit 0;; esac
               stat=§(sed -n 's/^.*) //p' "/proc/§pid/stat" 2>/dev/null)
-              argv=§(tr '\000' '\n' < "/proc/§pid/cmdline" 2>/dev/null)
+              argv=§(head -c 8192 "/proc/§pid/cmdline" 2>/dev/null | tr '\000' '\n')
               name=§(printf '%s\n' "§argv" | head -n 1)
               ticks=§(echo "§stat" | awk '{print §20}')
               case "§ticks" in ''|*[!0-9]*) echo UNKNOWN; exit 0;; esac
