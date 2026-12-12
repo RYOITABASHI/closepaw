@@ -73,12 +73,19 @@ class OkHttpRpcEnrollmentTransport(private val endpoint: RpcEndpoint) : RpcEnrol
                 continuation.invokeOnCancellation { call.cancel() }
                 call.enqueue(object : Callback {
                     override fun onFailure(call: Call, e: java.io.IOException) {
+                        android.util.Log.w("ClosePawMcpAudit", "rpc enroll https failed (diag): " +
+                            generateSequence(e as Throwable) { it.cause }.take(5)
+                                .joinToString(" <- ") { "${it.javaClass.simpleName}: ${it.message?.take(160)}" })
                         continuation.resumeWithException(IllegalStateException("Enrollment HTTPS failed"))
                     }
 
                     override fun onResponse(call: Call, response: Response) {
                         try {
                             val result = response.use {
+                                if (!it.isSuccessful) {
+                                    android.util.Log.w("ClosePawMcpAudit",
+                                        "rpc enroll rejected (diag): http=${it.code}")
+                                }
                                 check(it.isSuccessful) { "Enrollment exchange rejected" }
                                 val source = checkNotNull(it.body).source()
                                 check(!source.request(RPC_MAX_MESSAGE_BYTES + 1L))
@@ -134,6 +141,7 @@ class RpcEnrollment(context: Context) {
                 val signatures = app.packageManager.getPackageInfo(app.packageName,
                     PackageManager.GET_SIGNING_CERTIFICATES).signingInfo?.apkContentsSigners.orEmpty()
                 check(signatures.isNotEmpty())
+                android.util.Log.w("ClosePawMcpAudit", "rpc enroll exchange starting (diag)")
                 val response = withTimeout(30_000) {
                     transport.exchange(RpcEnrollmentRequest(registrationToken, encoder.encodeToString(csr.encoded),
                         Build.MODEL, Build.VERSION.SDK_INT, app.packageName,
