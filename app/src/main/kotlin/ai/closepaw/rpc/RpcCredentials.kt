@@ -75,7 +75,7 @@ internal fun clientAuth(slot: RpcCertificateSlot, ca: X509Certificate): RpcTlsCl
     return rpcTls(ca, manager)
 }
 
-internal fun rpcTls(ca: X509Certificate, manager: X509ExtendedKeyManager? = null): RpcTlsClientAuth {
+internal fun rpcTls(ca: X509Certificate, manager: X509ExtendedKeyManager? = null, protocol: String = "TLSv1.3"): RpcTlsClientAuth {
     require(ca.basicConstraints >= 0)
     val store = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
         load(null)
@@ -83,16 +83,16 @@ internal fun rpcTls(ca: X509Certificate, manager: X509ExtendedKeyManager? = null
     }
     val trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(store) }
         .trustManagers.filterIsInstance<X509TrustManager>().single()
-    val context = SSLContext.getInstance("TLSv1.3").apply {
+    val context = SSLContext.getInstance(protocol).apply {
         init(manager?.let { arrayOf(it) }, arrayOf(trust), null)
     }
     return RpcTlsClientAuth(context.socketFactory, trust)
 }
 
-internal fun RpcTlsClientAuth.clientBuilder(): OkHttpClient.Builder = OkHttpClient.Builder()
+internal fun RpcTlsClientAuth.clientBuilder(version: TlsVersion = TlsVersion.TLS_1_3): OkHttpClient.Builder = OkHttpClient.Builder()
     .sslSocketFactory(socketFactory, trustManager)
     .connectionSpecs(listOf(ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
-        .tlsVersions(TlsVersion.TLS_1_3).build()))
+        .tlsVersions(version).build()))
     .proxy(java.net.Proxy.NO_PROXY)
     .followRedirects(false)
     .followSslRedirects(false)

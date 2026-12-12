@@ -1,16 +1,11 @@
 package ai.closepaw.app
 
-import ai.closepaw.mcp.boundedLogText
+import ai.closepaw.browser.cdp.shizuku.IChromeDevtoolsUserService
+import ai.closepaw.browser.cdp.shizuku.LogcatReply
 import ai.closepaw.mcp.boundedUiTree
-import ai.closepaw.mcp.CaptureMode
 import ai.closepaw.mcp.effectiveLogLines
-import ai.closepaw.mcp.execProcess
-import ai.closepaw.mcp.LOG_BYTE_LIMIT
-import ai.closepaw.mcp.logcatArgs
 import ai.closepaw.mcp.McpTypedOpError
 import ai.closepaw.mcp.parseLogLines
-import ai.closepaw.mcp.pidofArgs
-import ai.closepaw.mcp.readLogsNotGrantedNote
 import ai.closepaw.mcp.ADB_WIFI_ENABLED
 import ai.closepaw.mcp.secureSettingError
 import ai.closepaw.mcp.SecureSettingNamespace
@@ -25,6 +20,7 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.os.RemoteException
 import android.provider.Settings
 import android.util.Base64
 import android.view.Display
@@ -33,8 +29,10 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asExecutor
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -44,7 +42,11 @@ import kotlinx.serialization.json.putJsonArray
 internal fun Context.canWriteSecureSettings(): Boolean =
     checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
 
-internal class McpDeviceOps(private val app: Context, private val audit: (String) -> Unit) {
+internal class McpDeviceOps(
+    private val app: Context,
+    private val obtainLogcatService: suspend () -> IChromeDevtoolsUserService? = { null },
+    private val audit: (String) -> Unit,
+) {
     fun call(name: String, args: JsonObject): JsonObject = when (name) {
         "secure_setting" -> secureSetting(args)
         "stop_all" -> stopAll(args)
@@ -160,7 +162,6 @@ internal class McpDeviceOps(private val app: Context, private val audit: (String
     }
 
     private fun readLogcat(args: JsonObject): JsonObject {
-        val hasReadLogs = app.checkSelfPermission(Manifest.permission.READ_LOGS) == PackageManager.PERMISSION_GRANTED
         checkKeys(args, "lines", "filter", "packageName")
         val lines = args["lines"]?.let {
             parseLogLines(it)
@@ -168,40 +169,40 @@ internal class McpDeviceOps(private val app: Context, private val audit: (String
         }
         val filter = args.optionalString("filter")
         val packageName = args.optionalString("packageName")
-        readLogsNotGrantedNote(hasReadLogs)?.let { note ->
-            validated {
-                packageName?.let(::validateLogcatPackage)
-                validateLogcatOptions(lines, filter)
-            }
-            return buildJsonObject {
-                put("text", "")
-                put("note", note)
+        validated {
+            packageName?.let(::validateLogcatPackage)
+            validateLogcatOptions(lines, filter)
+        }
+        // The MCP handler is synchronous and runs on the HTTP worker.
+        val response = runBlocking(Dispatchers.IO) {
+            val service = try {
+                obtainLogcatService()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            } ?: shizukuUnavailable()
+            try {
+                service.readLogcat(packageName, 0, effectiveLogLines(lines), filter, 10_000)
+            } catch (_: RemoteException) {
+                shizukuUnavailable()
+            } catch (_: SecurityException) {
+                shizukuUnavailable()
             }
         }
-
-        val lookup = packageName?.let { validated { pidofArgs(it) } }
-        val command = validated { logcatArgs(lines, filter, null) }
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-        try {
-            val pid = lookup?.let {
-                val result = execProcess(it, deadline, 1024, CaptureMode.PREFIX)
-                val resolved = result.text.decodeToString().trim().split(Regex("\\s+"))
-                    .firstNotNullOfOrNull { candidate -> candidate.toIntOrNull()?.takeIf { it > 0 } }
-                if (result.exit != 0 || resolved == null) {
-                    fail("package_pid_unavailable", "No PID found for packageName")
-                }
-                resolved
-            }
-            val argv = if (pid == null) command else logcatArgs(lines, filter, pid)
-            val result = execProcess(argv, deadline, LOG_BYTE_LIMIT + 1, CaptureMode.TAIL)
-            if (result.exit != 0) fail("logcat_failed", "logcat exited with code ${result.exit}")
-            return buildJsonObject {
-                put("text", boundedLogText(result.text, maxLines = effectiveLogLines(lines)))
-            }
-        } catch (_: TimeoutException) {
-            fail("logcat_timeout", "Logcat operation exceeded 10 seconds")
+        val reply = response ?: fail("logcat_failed", "UserService returned no logcat response")
+        val status = reply.substringBefore('\n', "").toIntOrNull()
+        return when (status) {
+            0 -> buildJsonObject { put("text", reply.substringAfter('\n')) }
+            LogcatReply.PACKAGE_PID_UNAVAILABLE -> fail("package_pid_unavailable", "No PID found for packageName")
+            LogcatReply.TIMEOUT -> fail("logcat_timeout", "Logcat operation exceeded 10 seconds")
+            LogcatReply.IO_FAILURE, null -> fail("logcat_failed", "Could not read logcat from the UserService")
+            else -> fail("logcat_failed", "logcat exited with code $status")
         }
     }
+
+    private fun shizukuUnavailable(): Nothing =
+        fail("shizuku_unavailable", "Shizuku UserService is unavailable")
 
     private fun captureScreen(): JsonObject {
         val service = AgentService.instance ?: fail("accessibility_not_bound", "Accessibility service is not bound")

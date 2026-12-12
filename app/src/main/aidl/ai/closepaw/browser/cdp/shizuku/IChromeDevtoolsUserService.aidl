@@ -99,4 +99,12 @@ interface IChromeDevtoolsUserService {
      * [content] preserves any non-ClosePaw entries that should remain trusted.
      */
     boolean writeAdbKeys(String content);
+
+    /**
+     * Read a bounded snapshot using fixed logcat and pidof commands. Supply a package
+     * with pid=0 for PID lookup, a positive PID with no package, or neither for all PIDs.
+     * Reply is a decimal exit code (or reserved negative status), LF, and bounded text.
+     */
+    String readLogcat(@nullable String packageName, int pid, int maxLines,
+                      @nullable String regexFilter, int timeoutMs);
 }

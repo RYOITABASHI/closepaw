@@ -31,5 +31,12 @@
     <string name="rpc_identity_key_version">鍵バージョン: %1$d</string>
     <string name="rpc_identity_expires">証明書の有効期限: %1$s</string>
     <string name="rpc_identity_endpoint">接続先: %1$s</string>
-    <string name="rpc_enrolled_note">登録は一度きりです。この画面からIDの差し替えやリセットはできません。</string>
+    <string name="rpc_enrolled_note">登録済みIDはすべてのRPC接続に使われます。受け付けられなくなった場合は、下から削除して登録し直してください。</string>
+    <string name="rpc_remove_identity_title">IDを削除</string>
+    <string name="rpc_remove_identity_note">登録済みの証明書と鍵をこの端末から削除し、登録し直せるようにします。接続先とCA証明書は残ります。再登録するまでRPCチャネルは使えません。</string>
+    <string name="rpc_remove_identity_button">IDを削除</string>
+    <string name="rpc_remove_identity_confirm">このIDを削除しますか？</string>
+    <string name="rpc_remove_identity_action">削除</string>
+    <string name="rpc_identity_removed">IDを削除しました。再登録するとチャネルが再開します。</string>
+    <string name="rpc_identity_remove_failed">IDを削除できませんでした。再試行してください。</string>
 </resources>

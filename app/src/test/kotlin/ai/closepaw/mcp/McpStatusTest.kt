@@ -22,7 +22,6 @@ class McpStatusTest {
         assertEquals(JsonPrimitive(true), status["accessibilitySettingOn"])
         val recovery = status.getValue("recovery").jsonObject
         assertEquals(JsonPrimitive("unavailable"), recovery["adb"])
-        assertEquals(JsonPrimitive(false), recovery["readLogsGranted"])
         val adb = status.getValue("adbChannel").jsonObject
         assertEquals(JsonPrimitive(37001), adb["lastPort"])
         assertEquals(adb["lastPort"], adb["lastSuccessfulPort"])
@@ -53,7 +52,6 @@ class McpStatusTest {
             adbStatus = { adb },
             recoveryStatus = { JsonObject(mapOf(
                 "adb" to JsonPrimitive("unavailable"),
-                "readLogsGranted" to JsonPrimitive(false),
             )) },
         ),
     ) {

@@ -12,7 +12,9 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.Button
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -42,7 +44,9 @@ import kotlinx.coroutines.withContext
  * (design §5.5). Enrollment is one-shot — [RpcEnrollment.enroll] refuses once an
  * identity exists — so once [RpcSettingsStore.enrolledIdentity] is present this
  * section shows the enrolled identity, the enable switch and an endpoint
- * repoint form; there is no re-enroll or reset path here.
+ * repoint form. An identity the receiver no longer accepts can be removed here
+ * ([RpcSettingsStore.clearIdentity]) so the owner can enroll again; the
+ * endpoint and CA stay saved across the removal.
  *
  * Token hygiene: the registration token lives only in plain [remember] state
  * (never rememberSaveable, never persisted, never logged), is snapshotted into
@@ -96,6 +100,13 @@ private fun RpcChannelCard() {
             enabled = on
             savedEndpoint = endpoint
             identity = enrolled
+            // Mirror the LaunchedEffect pre-fill: after an in-place identity
+            // removal the enrollment form must show the saved endpoint/CA
+            // again without the owner leaving and re-entering this screen.
+            if (enrolled == null && endpoint != null) {
+                channelUrl = endpoint.channelUrl
+                caText = endpoint.caCertificateDerBase64
+            }
         }
     }
 
@@ -149,6 +160,31 @@ private fun RpcChannelCard() {
                 Toast.makeText(context, enrolledMessage, Toast.LENGTH_SHORT).show()
             } else {
                 errorRes = failureRes
+            }
+        }
+    }
+
+    val removedMessage = stringResource(R.string.rpc_identity_removed)
+
+    fun removeIdentity() {
+        if (busy) return
+        busy = true
+        errorRes = 0
+        noticeRes = 0
+        scope.launch {
+            val removed = withContext(Dispatchers.IO) {
+                val store = RpcSettingsStore(context)
+                if (!store.clearIdentity()) return@withContext false
+                store.setEnabled(false)
+                McpServerController.sync(context)
+                true
+            }
+            reload()
+            busy = false
+            if (removed) {
+                Toast.makeText(context, removedMessage, Toast.LENGTH_SHORT).show()
+            } else {
+                errorRes = R.string.rpc_identity_remove_failed
             }
         }
     }
@@ -231,6 +267,7 @@ private fun RpcChannelCard() {
                 errorRes = errorRes,
                 busy = busy,
                 onRepoint = { url, ca -> repoint(url, ca) },
+                onRemoveIdentity = { removeIdentity() },
             )
         }
     }
@@ -336,6 +373,7 @@ private fun RpcIdentityDetails(
     @StringRes errorRes: Int,
     busy: Boolean,
     onRepoint: (String, String) -> Unit,
+    onRemoveIdentity: () -> Unit,
 ) {
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
     val fieldColors = OutlinedTextFieldDefaults.colors(
@@ -428,6 +466,50 @@ private fun RpcIdentityDetails(
             enabled = !busy && repointUrl.isNotBlank() && repointCa.isNotBlank(),
         ) {
             Text(stringResource(R.string.rpc_endpoint_save_button))
+        }
+        var confirmingRemove by remember { mutableStateOf(false) }
+        Text(
+            text = stringResource(R.string.rpc_remove_identity_title),
+            style = MaterialTheme.typography.bodySmall,
+            color = secondary,
+        )
+        Text(
+            text = stringResource(R.string.rpc_remove_identity_note),
+            style = MaterialTheme.typography.bodySmall,
+            color = secondary,
+        )
+        if (!confirmingRemove) {
+            TextButton(
+                onClick = { confirmingRemove = true },
+                enabled = !busy,
+            ) {
+                Text(
+                    stringResource(R.string.rpc_remove_identity_button),
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+        } else {
+            Text(
+                text = stringResource(R.string.rpc_remove_identity_confirm),
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(MaterialTheme.closePaw.spacing.sm)) {
+                Button(
+                    onClick = {
+                        confirmingRemove = false
+                        onRemoveIdentity()
+                    },
+                    enabled = !busy,
+                ) {
+                    Text(stringResource(R.string.rpc_remove_identity_action))
+                }
+                TextButton(
+                    onClick = { confirmingRemove = false },
+                    enabled = !busy,
+                ) {
+                    Text(stringResource(android.R.string.cancel))
+                }
+            }
         }
     }
 }

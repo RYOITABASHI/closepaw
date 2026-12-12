@@ -75,9 +75,6 @@ internal fun validateLogcatOptions(lines: Int?, filter: String?) {
         filter.none(Char::isISOControl)))
 }
 
-internal fun readLogsNotGrantedNote(hasReadLogs: Boolean): String? =
-    if (hasReadLogs) null else "read_logs_not_granted: logcat not executed; READ_LOGS grant required"
-
 internal fun logcatArgs(lines: Int?, filter: String?, pid: Int?): Array<String> {
     validateLogcatOptions(lines, filter)
     require(pid == null || pid > 0)

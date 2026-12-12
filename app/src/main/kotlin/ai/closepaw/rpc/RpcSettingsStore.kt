@@ -59,6 +59,37 @@ class RpcSettingsStore(context: Context) {
 
     fun enrolledIdentity(): RpcIdentity? = slots()?.current?.identity
 
+    /**
+     * Removes the enrolled identity (certificate slots + their AndroidKeyStore
+     * keys) so the device can enroll again. The endpoint and CA stay saved:
+     * re-enrollment after a lost or untrusted identity must not force the
+     * owner to re-enter them. Best-effort on the key deletion — a key whose
+     * slot record is gone can never be selected again. Returns whether the
+     * removal of the slots was committed.
+     */
+    fun clearIdentity(): Boolean {
+        val previousSlots = prefs.getString("certificate_slots", null)
+        val aliases = previousSlots?.let { Json.decodeFromString<RpcCertificateSlots>(it) }?.let { slots ->
+            listOfNotNull(slots.current.keyAlias, slots.next?.keyAlias)
+        }.orEmpty()
+        val committed = prefs.edit().remove("certificate_slots").commit()
+        if (!committed) {
+            // commit() has already changed the in-memory preferences.
+            prefs.edit().putString("certificate_slots", previousSlots).apply()
+            return false
+        }
+        if (aliases.isNotEmpty()) {
+            runCatching {
+                val keyStore = java.security.KeyStore.getInstance("AndroidKeyStore")
+                    .apply { load(null) }
+                aliases.forEach { alias ->
+                    if (keyStore.containsAlias(alias)) keyStore.deleteEntry(alias)
+                }
+            }
+        }
+        return true
+    }
+
     internal fun slots(): RpcCertificateSlots? =
         prefs.getString("certificate_slots", null)?.let { Json.decodeFromString(it) }
 
