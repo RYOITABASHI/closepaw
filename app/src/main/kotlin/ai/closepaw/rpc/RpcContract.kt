@@ -51,7 +51,9 @@ internal object RpcMethods {
         "get_rpc_health" to read,
         "cancel_request" to read.copy(safetyClass = RpcClass.CONTROL, cancellable = false),
         "get_request_status" to read,
-    ))
+    ).apply {
+        if (DRILL_RPC_ENABLED) putAll(DrillHoldRpc.methods)
+    })
 }
 
 /** Effect summary carried in a FINAL response body (design 6.4). */

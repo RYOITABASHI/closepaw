@@ -1,6 +1,7 @@
 package ai.closepaw.app
 
 import ai.closepaw.adb.AdbShellChannel
+import ai.closepaw.adb.LOCAL_ADB_DRILL_ENABLED
 import ai.closepaw.browser.cdp.shizuku.IChromeDevtoolsUserService
 import ai.closepaw.browser.cdp.shizuku.ShizukuUserServiceProvider
 import ai.closepaw.browser.cdp.shizuku.UserServiceTransport
@@ -77,7 +78,7 @@ internal class McpMaintenance(
     private var recoveryDeadlineJob: Job? = null
     private val probeBlindRebind = ProbeBlindRebindWindow()
     @Volatile private var confirmedReplacement: LiveServerRebindTiming.Replacement? = null
-    private var lastReadyServer: ShizukuServerIdentity.Present? = null
+    @Volatile private var lastReadyServer: ShizukuServerIdentity.Present? = null
     private val selfRestartAttachment = SelfRestartAttachmentWindow()
     private val healEvents = EventJournal { File(app.filesDir, "heal-events.jsonl") }
     private val incidentStore by lazy { ShizukuIncidentStore(healPrefs) }
@@ -1121,6 +1122,10 @@ internal class McpMaintenance(
         val passStartedAt = System.currentTimeMillis()
         val passStartedElapsed = SystemClock.elapsedRealtime()
         val adbWasConnected = channel.isConnected()
+        if (LOCAL_ADB_DRILL_ENABLED) checkStep("drillPart2") {
+            DrillPart2.onMaintenancePass(app, this)
+            "checked"
+        }
         reconcilePendingSelfRestart()
         checkStep("atomicRecovery") { reconcileAtomicRecovery(); "checked" }
         // Capture and attempt to stage the existing evidence before any recovery writes.
@@ -1134,6 +1139,7 @@ internal class McpMaintenance(
         val adb = checkStep("adb") {
             when {
                 channel.isConnected() -> "connected"
+                LOCAL_ADB_DRILL_ENABLED && channel.isDrillHeld() -> "unavailable"
                 !channel.paired -> "unpaired"
                 automaticHealingStopped -> "unavailable"
                 else -> {
@@ -1151,6 +1157,11 @@ internal class McpMaintenance(
                 }
             }
         }
+        // Let the drill claim a returning channel before any Shizuku recovery can use it.
+        if (LOCAL_ADB_DRILL_ENABLED && !adbWasConnected && channel.isConnected()) checkStep("drillPart2Reconnect") {
+            DrillPart2.onMaintenancePass(app, this)
+            "checked"
+        }
         observeAdbGeneration()
         // A reconnect can expose evidence that was inaccessible at the start of the pass.
         if (!adbWasConnected && adb == "connected") {
@@ -1162,8 +1173,16 @@ internal class McpMaintenance(
             if (automaticHealingStopped) watchdogResidency.wireName else ensureWatchdog()
         }
         val shizukuState = checkStep("shizuku") {
+            val drillInventoryBeforeRefresh = if (LOCAL_ADB_DRILL_ENABLED) lastInventory else null
             ShizukuReadiness.observeBinder(::advanceCoordinatorGeneration)
             val previous = refreshShizukuReadiness()
+            // The first pass can establish inventory here. Give the drill that evidence before writes.
+            if (LOCAL_ADB_DRILL_ENABLED && lastInventory != drillInventoryBeforeRefresh) {
+                checkStep("drillPart2Inventory") {
+                    DrillPart2.onMaintenancePass(app, this)
+                    "checked"
+                }
+            }
             migrateSelfRestartBudget()
             observeSelfRestartAttachment(previous)
             if (!previous.ready && incidentStore.open() == null) updateIncident { it }
@@ -1576,6 +1595,7 @@ internal class McpMaintenance(
         recordHeal(if (received) "shizuku_binder_reaccepted" else "shizuku_binder_reaccept_timeout",
             "server_pid=${identity.pid} attempt=${ledger.attempts}")
         if (BinderReacceptPlan.afterVerification(received) != BinderReacceptPlan.ReacceptNextStep.ACCEPTED) return false
+        if (LOCAL_ADB_DRILL_ENABLED) recordDrillReacceptance(app, identity)
         if (incidentStore.open() != null) updateIncident { it.copy(rebind = RecoveryStage.VERIFIED) }
         confirmedReplacement = null
         return true
@@ -1802,6 +1822,7 @@ internal class McpMaintenance(
             is AtomicRecoveryOutcome.Accepted -> {
                 updateIncident { it.copy(rebind = RecoveryStage.VERIFIED) }
                 recordHeal("shizuku_binder_reaccepted_atomic", "server_pid=${outcome.identity.pid}")
+                if (LOCAL_ADB_DRILL_ENABLED) recordDrillReacceptance(app, outcome.identity)
                 if (!verifiedStable) fail(CoordinatorRefusal.UNAVAILABLE)
             }
             is AtomicRecoveryOutcome.RecreationDenied -> if (!verifiedStable) fail(CoordinatorRefusal.UNAVAILABLE)
@@ -2119,6 +2140,27 @@ internal class McpMaintenance(
             !SelfRestartLatch.isEngaged(SystemClock.elapsedRealtime())
     }
 
+    internal val rpcDrillScope: CoroutineScope get() = scope
+
+    internal val rpcDrillFilesDir: File get() = app.filesDir
+
+    internal fun rpcDrillManifestBusy(): Boolean = LOCAL_ADB_DRILL_ENABLED && DrillPart2.busy(app)
+
+    internal fun drillWriteRefused(): Boolean = writeRefusal() != null
+
+    internal fun drillInventory(): ShizukuInventory? = lastInventory
+
+    internal fun drillLastReadyServer(): ShizukuServerIdentity.Present? = lastReadyServer
+
+    internal fun drillAdbDegraded(): Boolean =
+        !channel.isConnected() && channel.paired &&
+            channel.connectionActivity == AdbShellChannel.ConnectionActivity.IDLE &&
+            channel.lastConnectionError == null && lastCheck?.adb != "check_failed" &&
+            Settings.Global.getString(app.contentResolver, ADB_WIFI_ENABLED) != "0"
+
+    internal fun rpcDrillCanArm(): Boolean =
+        LOCAL_ADB_DRILL_ENABLED && rpcRecoverySafe() == true && writeRefusal() == null
+
     internal fun rpcVirtualDisplayActive(): Boolean = isVirtualDisplaySessionActive()
 
     internal suspend fun <T> withRpcRecoveryWrite(block: suspend () -> T): T =
@@ -2144,6 +2186,7 @@ internal class McpMaintenance(
 
     private suspend fun checkAccessibility() {
         if (accessibilitySettingOn(app) && AgentService.instance != null) return
+        if (LOCAL_ADB_DRILL_ENABLED && channel.isDrillHeld()) return
         if (!claimRecovery()) return
         val direct = app.canWriteSecureSettings()
         if (!direct && !channel.isConnected()) {

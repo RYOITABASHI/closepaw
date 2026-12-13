@@ -86,8 +86,8 @@ ClosePaw is an open-source **agent harness for Android**. Give it a natural-lang
 ```bash
 git clone https://github.com/imoonkey/closepaw.git
 cd closepaw
-./gradlew assembleDebug
-adb install app/build/outputs/apk/debug/app-debug.apk
+./gradlew :app:assembleProductionDebug
+adb install app/build/outputs/apk/production/debug/app-production-debug.apk
 ```
 
 > Requires JDK 17 and the Android SDK.

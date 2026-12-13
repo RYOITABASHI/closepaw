@@ -25,6 +25,33 @@ internal class AdbShellChannel(context: Context) {
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("closepaw-adb-channel", Context.MODE_PRIVATE)
     private val mutex = Mutex()
+    private val drillHold = if (LOCAL_ADB_DRILL_ENABLED) LocalAdbHold(app) else null
+
+    internal fun isDrillHeld(): Boolean =
+        LOCAL_ADB_DRILL_ENABLED && drillHold?.blocksReconnect() == true
+
+    // The drill invokes prepareDrop inside the RPC commit, then closes the
+    // captured transport outside the STOP-ALL monitor but still under mutex.
+    internal suspend fun <T> withDrillHold(
+        block: suspend (LocalAdbHold, prepareDrop: (() -> Unit) -> (() -> Unit)?) -> T,
+    ): T {
+        if (!LOCAL_ADB_DRILL_ENABLED) error("Local ADB drill flavor required")
+        return withContext(Dispatchers.IO) {
+            val hold = checkNotNull(drillHold)
+            mutex.withLock {
+                block(hold, prepareDrop@{ beforeDrop ->
+                    val client = manager ?: return@prepareDrop null
+                    if (!isConnected()) return@prepareDrop null
+                    beforeDrop()
+                    reconnectFence++
+                    activeConnection = null
+                    val disconnect: () -> Unit = { client.disconnect() }
+                    disconnect
+                })
+            }
+        }
+    }
+
     // Owned by mutex.
     private var manager: AdbConnectionManager? = null
     @Volatile private var activeConnection: AdbConnection? = null
@@ -72,6 +99,7 @@ internal class AdbShellChannel(context: Context) {
     }
 
     suspend fun connectAuto(): Boolean = mutex.withLock {
+        if (LOCAL_ADB_DRILL_ENABLED && isDrillHeld()) return@withLock false
         isConnected() || withContext(Dispatchers.IO) {
             connectUsingPorts(lastPort, ::discoverPort, ::recordDiscovery, ::connectLocked)
         }
@@ -80,6 +108,7 @@ internal class AdbShellChannel(context: Context) {
     /** Maintenance can use recorded candidates without starting another NSD scan. */
     suspend fun connectKnownPorts(): Boolean = withContext(Dispatchers.IO) {
         mutex.withLock {
+            if (LOCAL_ADB_DRILL_ENABLED && isDrillHeld()) return@withLock false
             if (isConnected()) return@withLock true
             val status = portStatus()
             connectUsingPorts(status.lastPort, { status.discoveredPort }, ::connectLocked)
@@ -89,6 +118,7 @@ internal class AdbShellChannel(context: Context) {
     /** Record every valid observation. Only a disconnected channel can promote it. */
     suspend fun rediscover(): Boolean = withContext(Dispatchers.IO) {
         mutex.withLock {
+            if (LOCAL_ADB_DRILL_ENABLED && isDrillHeld()) return@withLock false
             val discovered = discoverPort().validAdbPort() ?: return@withLock false
             recordDiscovery(discovered)
             if (shouldAttemptPromotion(isConnected(), lastPort, discovered)) {
@@ -101,6 +131,7 @@ internal class AdbShellChannel(context: Context) {
 
     internal suspend fun reconnectClient(beforeDisconnect: suspend () -> Unit): Boolean = withContext(Dispatchers.IO) {
         mutex.withLock {
+            if (LOCAL_ADB_DRILL_ENABLED && isDrillHeld()) return@withLock false
             val reconnectManager = manager ?: AdbConnectionManager.loadExisting(app)?.also { manager = it }
                 ?: return@withLock false
             if (!paired) return@withLock false
@@ -157,6 +188,7 @@ internal class AdbShellChannel(context: Context) {
     }
 
     private suspend fun connectLocked(port: Int): Boolean {
+        if (LOCAL_ADB_DRILL_ENABLED && isDrillHeld()) return false
         if (isConnected() && lastPort == port) return true
         activeConnection = null
         connectionActivity = ConnectionActivity.CONNECTING

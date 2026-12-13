@@ -25,7 +25,7 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 PACKAGE="ai.closepaw"
-APK_PATH="$PROJECT_ROOT/app/build/outputs/apk/debug/app-debug.apk"
+APK_PATH="$PROJECT_ROOT/app/build/outputs/apk/production/debug/app-production-debug.apk"
 
 # Colors
 GREEN='\033[0;32m'
@@ -126,7 +126,7 @@ fi
 # 3. Build APK
 log "Building APK..."
 cd "$PROJECT_ROOT"
-./gradlew :app:assembleDebug --quiet --no-configuration-cache || err "Build failed"
+./gradlew :app:assembleProductionDebug --quiet --no-configuration-cache || err "Build failed"
 ok "APK built successfully"
 
 # 4. Install APK (replacement install - preserves data)

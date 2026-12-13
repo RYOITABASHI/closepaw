@@ -43,6 +43,12 @@ android {
         }
     }
 
+    flavorDimensions += "distribution"
+    productFlavors {
+        create("production") { dimension = "distribution" }
+        create("drill") { dimension = "distribution" }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -126,7 +132,7 @@ licenseReport {
 }
 
 // Surface the license JSON to debug builds too. The plugin auto-wires
-// `licenseReleaseReport` into the release `assets` task, but debug needs an
+// the variant license report into the release assets task, but debug needs an
 // explicit hook so the in-app page works in regular `assembleDebug` builds.
 //
 // gradle-license-plugin 0.9.8 calls `Task.project` at execution time, which
@@ -135,12 +141,15 @@ licenseReport {
 // tasks as not-compatible so Gradle falls back to a non-cached execution
 // just for them — the rest of the build keeps using the cache.
 afterEvaluate {
-    listOf("licenseDebugReport", "licenseReleaseReport").forEach { name ->
-        tasks.findByName(name)?.notCompatibleWithConfigurationCache(
-            "gradle-license-plugin 0.9.8 uses Task.project at execution time"
-        )
+    val distributions = listOf("Production", "Drill")
+    for (distribution in distributions) {
+        for (buildType in listOf("Debug", "Release")) {
+            tasks.findByName("license$distribution${buildType}Report")?.notCompatibleWithConfigurationCache(
+                "gradle-license-plugin 0.9.8 uses Task.project at execution time"
+            )
+        }
+        tasks.findByName("merge${distribution}DebugAssets")?.dependsOn("license${distribution}DebugReport")
     }
-    tasks.findByName("mergeDebugAssets")?.dependsOn("licenseDebugReport")
 
     // Kotlin 2.3.0's `produceReleaseComposeMapping` ships an older ASM that
     // can't read class file major version 69 (Java 25). bcprov-jdk18on:1.84
@@ -148,11 +157,13 @@ afterEvaluate {
     // crashes the mapping task. The mapping file is debug-only metadata for
     // Compose-aware stack traces — skipping the whole pipeline (produce →
     // merge → report) doesn't affect APK contents.
-    listOf(
-        "produceReleaseComposeMapping",
-        "mergeReleaseComposeMapping",
-        "reportReleaseComposeMappingErrors",
-    ).forEach { tasks.findByName(it)?.enabled = false }
+    for (distribution in distributions) {
+        listOf(
+            "produce${distribution}ReleaseComposeMapping",
+            "merge${distribution}ReleaseComposeMapping",
+            "report${distribution}ReleaseComposeMappingErrors",
+        ).forEach { tasks.findByName(it)?.enabled = false }
+    }
 }
 
 // Kotlin 2.3.0 compilerOptions DSL (replaces deprecated kotlinOptions)
