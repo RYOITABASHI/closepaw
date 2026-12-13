@@ -102,10 +102,14 @@ internal class VirtualDisplayAppController(
                 }
         }
 
-        suspend fun launchApp(packageName: String): ActionResult {
+        suspend fun launchApp(
+                packageName: String,
+                refuseIfOnMainDisplay: Boolean = false,
+                alreadyInForeground: Boolean = false,
+        ): ActionResult {
                 val displayId = displayIdProvider()
                 var forceNewTask = false
-                if (strictIsolation) {
+                if (strictIsolation || refuseIfOnMainDisplay) {
                         val mainTaskIds = withContext(Dispatchers.IO) {
                                 shizuku.rootTaskIdsOnDisplay(Display.DEFAULT_DISPLAY, packageName)
                         } ?: return ActionResult.Failure(
@@ -113,6 +117,9 @@ internal class VirtualDisplayAppController(
                                 AppLaunchFailureCode.UNVERIFIABLE,
                         )
                         if (mainTaskIds.isNotEmpty()) {
+                                if (refuseIfOnMainDisplay) return ActionResult.Failure(
+                                        callerVetoMessage(packageName), AppLaunchFailureCode.OWNER_ON_MAIN_DISPLAY,
+                                )
                                 val canDuplicate = withContext(Dispatchers.IO) {
                                         canLaunchInSeparateTask(packageName)
                                 } ?: return ActionResult.Failure(
@@ -128,25 +135,31 @@ internal class VirtualDisplayAppController(
                                 forceNewTask = true
                         }
                 }
-                val restorer = mainDisplayTasks ?: return launchApp(packageName, displayId, newTask = forceNewTask)
+                if (alreadyInForeground) return ActionResult.Success("App is already in the foreground")
                 return try {
+                        val restorer = mainDisplayTasks ?: return launchApp(
+                                packageName, displayId, forceNewTask, refuseIfOnMainDisplay,
+                        )
                         restorer.aroundLaunch(
                                 packageName,
                                 displayId,
-                                launchGate = if (strictIsolation) { mainTasks ->
-                                        if (mainTasks.any { it.packageName == packageName } &&
-                                                canLaunchInSeparateTask(packageName) != true
-                                        ) {
+                                launchGate = if (strictIsolation || refuseIfOnMainDisplay) { mainTasks ->
+                                        if (mainTasks.none { it.packageName == packageName }) null
+                                        else if (refuseIfOnMainDisplay) callerVetoMessage(packageName)
+                                        else if (canLaunchInSeparateTask(packageName) != true) {
                                                 "App is open on the main display; refusing to move it for an isolated session: $packageName"
                                         } else null
                                 } else null,
                         ) { newTask ->
-                                launchApp(packageName, displayId, forceNewTask || newTask)
+                                launchApp(packageName, displayId, forceNewTask || newTask, refuseIfOnMainDisplay)
                         }
                 } catch (e: LaunchRefusedException) {
                         ActionResult.Failure(e.reason, e.code)
                 }
         }
+
+        private fun callerVetoMessage(packageName: String): String =
+                "App is currently on the main display; launch refused by the caller's veto: $packageName"
 
         private fun canLaunchInSeparateTask(packageName: String): Boolean? {
                 val pm = service.packageManager
@@ -168,8 +181,14 @@ internal class VirtualDisplayAppController(
          * display 0 gets a separate task here instead of having that task moved off display 0
          * (singleTask / singleInstance activities ignore the flag; see [MainDisplayTaskGuard]).
          */
-        private suspend fun launchApp(packageName: String, displayId: Int, newTask: Boolean): ActionResult {
+        private suspend fun launchApp(
+                packageName: String,
+                displayId: Int,
+                newTask: Boolean,
+                refuseIfOnMainDisplay: Boolean,
+        ): ActionResult {
                 return withContext(Dispatchers.IO) {
+                        var shellLaunchAttempted = false
                         try {
                                 val launchIntent =
                                         service.packageManager.getLaunchIntentForPackage(packageName)
@@ -188,13 +207,19 @@ internal class VirtualDisplayAppController(
                                 // The restorer's sample precedes this dispatcher hop and intent lookup.
                                 // Check again on the launch thread before each possible dispatch.
                                 fun requiresSeparateTask(): Boolean {
-                                        if (!strictIsolation) return false
+                                        if (!strictIsolation && !refuseIfOnMainDisplay) return false
                                         val tasks = shizuku.rootTaskIdsOnDisplay(Display.DEFAULT_DISPLAY, packageName)
                                                 ?: throw LaunchRefusedException(
                                                         "Could not revalidate main-display tasks for an isolated launch",
                                                         AppLaunchFailureCode.UNVERIFIABLE,
                                                 )
                                         if (tasks.isEmpty()) return false
+                                        if (refuseIfOnMainDisplay) {
+                                                throw LaunchRefusedException(
+                                                        callerVetoMessage(packageName),
+                                                        AppLaunchFailureCode.OWNER_ON_MAIN_DISPLAY,
+                                                )
+                                        }
                                         if (canLaunchInSeparateTask(packageName) != true) {
                                                 throw LaunchRefusedException(
                                                         "App is open on the main display; refusing to move it for an isolated session: $packageName",
@@ -220,6 +245,7 @@ internal class VirtualDisplayAppController(
                                         if (isDispatchCancelled?.invoke() == true) {
                                                 return@withContext ActionResult.Cancelled("Cancelled before launch")
                                         }
+                                        shellLaunchAttempted = true
                                         val code = shizuku.executeShellCommand(cmd)
                                         if (code == 0) {
                                                 dispatchedMessage = "Launched $component on display $displayId (shell)"
@@ -247,6 +273,9 @@ internal class VirtualDisplayAppController(
                                 verifyLaunchSurfaced(packageName, displayId)?.let { return@withContext it }
                                 ActionResult.Success(dispatchedMessage)
                         } catch (e: LaunchRefusedException) {
+                                // Keep restoration tracking after a shell launch attempt, even if
+                                // revalidation subsequently vetoes the intent fallback.
+                                if (refuseIfOnMainDisplay && !shellLaunchAttempted) throw e
                                 ActionResult.Failure(e.reason, e.code)
                         } catch (e: Exception) {
                                 Log.e(TAG, "Failed to launch $packageName on display $displayId", e)

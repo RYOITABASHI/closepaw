@@ -8,7 +8,22 @@ import ai.closepaw.protocol.ApprovalDecision
 import ai.closepaw.protocol.AppTier
 import ai.closepaw.platform.ActionResult
 import ai.closepaw.platform.AppInfo
+import ai.closepaw.platform.virtualdisplay.DisplayTask
+import ai.closepaw.platform.virtualdisplay.MainDisplayTaskRestorer
+import ai.closepaw.platform.virtualdisplay.ShizukuClient
+import ai.closepaw.platform.virtualdisplay.VirtualDisplayAppController
+import ai.closepaw.platform.virtualdisplay.VirtualDisplayPlatform
 import ai.closepaw.test.FakeAndroidPlatform
+import android.accessibilityservice.AccessibilityService
+import android.content.ComponentName
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.view.Display
+import io.mockk.coEvery
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.verify
 import ai.closepaw.tool.impl.OpenAppTool
 import ai.closepaw.tool.impl.resolveOpenApp
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -209,6 +224,146 @@ class ToolRouterTest {
 
         assertThat(envelope["failureCode"]).isEqualTo(JsonPrimitive("capture_unavailable"))
         assertThat(envelope["output"]).isEqualTo(JsonPrimitive("Screen unavailable"))
+    }
+
+    @Test
+    fun `caller veto catches a late main display task before either launch path`() = runTest {
+        for (shellAvailable in listOf(true, false)) {
+            val launch = DisplayLaunchFixture(shellAvailable = shellAvailable)
+            // Absent at preflight and in the restorer snapshot. Present at dispatch.
+            every { launch.shizuku.rootTaskIdsOnDisplay(Display.DEFAULT_DISPLAY, launch.packageName) } returnsMany
+                listOf(emptySet(), setOf(7))
+
+            val result = launch.openApp(veto = true, exactPackage = shellAvailable) as ToolCallResult.Error
+            val envelope = buildJsonObject { putSessionActionOutput("open_app", result, result.error) }
+
+            assertThat(envelope["failureCode"]).isEqualTo(JsonPrimitive("owner_on_main_display"))
+            assertThat(result.error).contains("currently on the main display; launch refused by the caller's veto")
+            verify(exactly = 0) {
+                launch.shizuku.executeShellCommand(any())
+                launch.shizuku.launchOnDisplay(any(), any(), any())
+                launch.shizuku.moveTaskToFront(any())
+            }
+            verify(exactly = 1) { launch.shizuku.rootTasksOnDisplay(launch.displayId) }
+        }
+    }
+
+    @Test
+    fun `caller veto permits normal launch when main display has no matching task`() = runTest {
+        val launch = DisplayLaunchFixture()
+
+        val result = launch.openApp(veto = true) as ToolCallResult.Success
+
+        assertThat(result.output).isEqualTo("Launched X (${launch.packageName})")
+        verify(exactly = 1) { launch.shizuku.executeShellCommand(launch.shellCommand()) }
+    }
+
+    @Test
+    fun `omitted and false veto keep legacy separate task launches`() = runTest {
+        for (veto in listOf(null, false)) {
+            val launch = DisplayLaunchFixture(ownerPresent = true)
+
+            val result = launch.openApp(veto = veto) as ToolCallResult.Success
+
+            assertThat(result.output).isEqualTo("Launched X (${launch.packageName})")
+            verify(exactly = 1) { launch.shizuku.executeShellCommand(launch.shellCommand(duplicate = true)) }
+            verify(exactly = 2) {
+                launch.shizuku.rootTaskIdsOnDisplay(Display.DEFAULT_DISPLAY, launch.packageName)
+            }
+        }
+    }
+
+    @Test
+    fun `legacy isolation still refuses a non duplicable app on the main display`() = runTest {
+        val launch = DisplayLaunchFixture(ownerPresent = true, launchMode = ActivityInfo.LAUNCH_SINGLE_TASK)
+
+        val result = launch.openApp(veto = false) as ToolCallResult.Error
+
+        assertThat(result.code).isEqualTo("owner_on_main_display")
+        assertThat(result.error).contains("refusing to move it for an isolated session")
+        verify(exactly = 0) {
+            launch.shizuku.executeShellCommand(any())
+            launch.shizuku.launchOnDisplay(any(), any(), any())
+        }
+    }
+
+    @Test
+    fun `caller veto refuses even if the app is already foreground on the virtual display`() = runTest {
+        val launch = DisplayLaunchFixture(ownerPresent = true, alreadyInForeground = true)
+
+        val result = launch.openApp(veto = true) as ToolCallResult.Error
+
+        assertThat(result.code).isEqualTo("owner_on_main_display")
+        verify(exactly = 0) {
+            launch.shizuku.executeShellCommand(any())
+            launch.shizuku.launchOnDisplay(any(), any(), any())
+        }
+    }
+
+    private class DisplayLaunchFixture(
+        shellAvailable: Boolean = true,
+        ownerPresent: Boolean = false,
+        alreadyInForeground: Boolean = false,
+        launchMode: Int = ActivityInfo.LAUNCH_MULTIPLE,
+    ) {
+        val packageName = "com.twitter.android"
+        val displayId = 42
+        val shizuku = mockk<ShizukuClient>()
+        private val platform = mockk<VirtualDisplayPlatform>()
+        private val componentName = "$packageName/.MainActivity"
+        private val apps = listOf(AppInfo("com.example.decoy", packageName), AppInfo(packageName, "X"))
+
+        init {
+            val service = mockk<AccessibilityService>()
+            val packageManager = mockk<PackageManager>()
+            val intent = mockk<Intent>()
+            val component = mockk<ComponentName>()
+            every { service.packageManager } returns packageManager
+            every { packageManager.getLaunchIntentForPackage(packageName) } returns intent
+            every { intent.component } returns component
+            every { intent.addFlags(any()) } returns intent
+            every { component.flattenToShortString() } returns componentName
+            every { packageManager.getActivityInfo(component, 0) } returns ActivityInfo().apply {
+                this.launchMode = launchMode
+            }
+            every { shizuku.isAvailable() } returns shellAvailable
+            every { shizuku.executeShellCommand(any()) } returns 0
+            every { shizuku.lastRootTaskReadSource() } returns null
+            every { shizuku.rootTaskIdsOnDisplay(Display.DEFAULT_DISPLAY, packageName) } returns
+                if (ownerPresent) setOf(7) else emptySet()
+            every { shizuku.rootTasksOnDisplay(Display.DEFAULT_DISPLAY) } returns
+                if (ownerPresent) listOf(DisplayTask(7, packageName)) else emptyList()
+            every { shizuku.rootTasksOnDisplay(displayId) } returnsMany
+                listOf(emptyList(), listOf(DisplayTask(8, packageName)))
+            val restorer = MainDisplayTaskRestorer(shizuku, emptySet(), strictIsolation = true)
+            val controller = VirtualDisplayAppController(
+                service, shizuku, { displayId }, restorer, strictIsolation = true,
+            )
+            every { platform.getCurrentPackageName() } returns packageName.takeIf { alreadyInForeground }
+            coEvery { platform.launchApp(packageName) } coAnswers { controller.launchApp(packageName) }
+            coEvery { platform.launchApp(packageName, true, any()) } coAnswers {
+                controller.launchApp(packageName, true, thirdArg())
+            }
+            coEvery { platform.captureScreen() } coAnswers { FakeAndroidPlatform().captureScreen() }
+        }
+
+        suspend fun openApp(veto: Boolean?, exactPackage: Boolean = false): ToolCallResult {
+            val registry = ToolRegistry().apply { register(OpenAppTool()) }
+            val router = ToolRouter(registry, PolicyEngine(ApprovalMode.AUTO_APPROVE, AppClassifier(emptyMap())))
+            val query = if (exactPackage) packageName else "X"
+            val context = SimpleToolRouterContext(
+                platform, external = true,
+                openAppResolution = resolveOpenApp(query, apps, packageName.takeIf { exactPackage }),
+            )
+            val params = JSONObject().put("app_name", query)
+            if (veto != null) params.put("refuseIfOnMainDisplay", veto)
+            return router.execute("open_app", params, context)
+        }
+
+        fun shellCommand(duplicate: Boolean = false): Array<String> {
+            val command = arrayOf("am", "start", "-n", componentName, "--display", "$displayId")
+            return if (duplicate) command + "--activity-multiple-task" else command
+        }
     }
 
     private suspend fun openApp(

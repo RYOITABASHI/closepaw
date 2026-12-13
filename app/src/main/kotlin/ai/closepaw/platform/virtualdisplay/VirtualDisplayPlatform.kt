@@ -1446,9 +1446,18 @@ class VirtualDisplayPlatform(
         return appController.getInstalledApps()
     }
 
-    override suspend fun launchApp(packageName: String): ActionResult {
+    override suspend fun launchApp(packageName: String): ActionResult =
+        launchApp(packageName, refuseIfOnMainDisplay = false)
+
+    internal suspend fun launchApp(
+        packageName: String,
+        refuseIfOnMainDisplay: Boolean,
+        alreadyInForeground: Boolean = false,
+    ): ActionResult {
         return try {
-            arbiter.withRunningLease { appController.launchApp(packageName) }
+            arbiter.withRunningLease {
+                appController.launchApp(packageName, refuseIfOnMainDisplay, alreadyInForeground)
+            }
         } catch (e: PlatformNotRunningException) {
             ActionResult.Failure("Virtual display not running (${e.message})")
         }

@@ -5,6 +5,7 @@ import ai.closepaw.app.goalFingerprint
 import ai.closepaw.platform.AppInfo
 import ai.closepaw.platform.AppLaunchFailureCode
 import ai.closepaw.platform.ActionResult
+import ai.closepaw.platform.virtualdisplay.VirtualDisplayPlatform
 import ai.closepaw.protocol.AppTier
 import ai.closepaw.tool.action.buildObservation
 import ai.closepaw.tool.ToolExecutionContext
@@ -97,6 +98,10 @@ If the app is not found, suggestions will be provided.
                     put("type", "string")
                     put("description", "Name of the app to open (e.g., 'Gmail', 'Settings', 'Chrome'). Case-insensitive.")
                 })
+                put("refuseIfOnMainDisplay", JSONObject().apply {
+                    put("type", "boolean")
+                    put("description", "For external virtual-display sessions, refuse if the app has a root task on the main display.")
+                })
             })
             put("required", JSONArray(listOf("app_name")))
             put("additionalProperties", false)
@@ -107,6 +112,9 @@ If the app is not found, suggestions will be provided.
         val appName = params.optString("app_name", "").trim()
         if (appName.isEmpty()) {
             return ValidationResult.Invalid("open_app requires app_name")
+        }
+        if (params.has("refuseIfOnMainDisplay") && params.opt("refuseIfOnMainDisplay") !is Boolean) {
+            return ValidationResult.Invalid("refuseIfOnMainDisplay must be a boolean")
         }
         return ValidationResult.Valid
     }
@@ -216,25 +224,33 @@ private class OpenAppInvocation(
         }
 
         // --- Foreground check: skip re-launch if already open ---
-        val currentPackage = context.platform.getCurrentPackageName()
-        if (currentPackage != null && currentPackage == targetPackage) {
+        val vetoPlatform = if (context.externalDriver && params.opt("refuseIfOnMainDisplay") == true) {
+            context.platform as? VirtualDisplayPlatform
+        } else null
+        val alreadyInForeground = context.platform.getCurrentPackageName() == targetPackage
+        fun alreadyOpen(): ToolExecutionResult.Success {
             Log.d(TAG, "'${match.label}' is already in the foreground, skipping launch")
             return ToolExecutionResult.Success(
                 output = "'${match.label}' is already in the foreground. No action needed."
             )
         }
 
+        if (alreadyInForeground && vetoPlatform == null) return alreadyOpen()
+
         // --- Launch ---
         if (context.externalDriver && context.isCancelled()) {
             return ToolExecutionResult.Cancelled("Cancelled before launch")
         }
-        val result = context.platform.launchApp(targetPackage)
+        val result = vetoPlatform?.launchApp(
+            targetPackage, refuseIfOnMainDisplay = true, alreadyInForeground = alreadyInForeground,
+        ) ?: context.platform.launchApp(targetPackage)
         if (context.externalDriver && result is ActionResult.Cancelled) {
             return ToolExecutionResult.Cancelled(result.reason)
         }
 
         return when (result) {
             is ActionResult.Success -> {
+                if (alreadyInForeground) return alreadyOpen()
                 delay(UI_SETTLE_DELAY_MS)
 
                 val snapshot = try {
