@@ -1,5 +1,6 @@
 package ai.closepaw.platform.virtualdisplay
 
+import ai.closepaw.platform.AppLaunchFailureCode
 import android.app.ActivityOptions
 import android.content.Context
 import android.content.Intent
@@ -41,7 +42,7 @@ internal enum class MainDisplayReconcileOutcome {
     FAILED,
 }
 
-internal class LaunchRefusedException(val reason: String) : Exception(reason)
+internal class LaunchRefusedException(val reason: String, val code: String) : Exception(reason)
 
 internal class MainDisplayTaskRestorer(
         private val shizuku: ShizukuClient,
@@ -93,12 +94,18 @@ internal class MainDisplayTaskRestorer(
             mutex.withLock {
                 val initialMain = withContext(Dispatchers.IO) { readRootTasks(MAIN) }
                 if (launchGate != null && initialMain == null) {
-                    throw LaunchRefusedException("Could not verify main-display tasks for an isolated launch")
+                    throw LaunchRefusedException(
+                            "Could not verify main-display tasks for an isolated launch",
+                            AppLaunchFailureCode.UNVERIFIABLE,
+                    )
                 }
                 val vdBefore = withContext(Dispatchers.IO) { readRootTasks(vdDisplayId) }
                 val mainBefore = if (launchGate != null) {
                     withContext(Dispatchers.IO) { readRootTasks(MAIN) }
-                        ?: throw LaunchRefusedException("Could not revalidate main-display tasks for an isolated launch")
+                        ?: throw LaunchRefusedException(
+                                "Could not revalidate main-display tasks for an isolated launch",
+                                AppLaunchFailureCode.UNVERIFIABLE,
+                        )
                 } else initialMain
                 synchronized(guard) {
                     if (mainBefore != null) guard.observeMain(mainBefore)
@@ -109,7 +116,9 @@ internal class MainDisplayTaskRestorer(
                 val newTask = mainBefore != null && vdBefore != null &&
                         MainDisplayTaskGuard.shouldLaunchInNewTask(packageName, mainBefore, vdBefore)
                 if (launchGate != null && mainBefore != null) {
-                    launchGate(mainBefore)?.let { throw LaunchRefusedException(it) }
+                    launchGate(mainBefore)?.let {
+                        throw LaunchRefusedException(it, AppLaunchFailureCode.OWNER_ON_MAIN_DISPLAY)
+                    }
                 }
                 val result = launch(newTask)
                 if (mainBefore != null) {

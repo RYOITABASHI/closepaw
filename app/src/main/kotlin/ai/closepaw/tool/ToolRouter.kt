@@ -357,7 +357,9 @@ class ToolRouter(
                         resolvedCallId, toolName, params, executionResult.error, executionResult.exception
                     )
                     updateState(errorState, onStateChange)
-                    ToolCallResult.Error(resolvedCallId, executionResult.error, executionResult.exception)
+                    ToolCallResult.Error(
+                        resolvedCallId, executionResult.error, executionResult.exception, executionResult.code,
+                    )
                 }
                 
                 is ToolExecutionResult.Cancelled -> {

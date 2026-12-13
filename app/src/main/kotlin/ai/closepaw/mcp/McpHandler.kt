@@ -259,31 +259,35 @@ class McpHandler(
     }
 
     private fun sessionOp(name: String, args: JsonObject): ToolOutcome {
+        fun sessionError(handle: String?, code: String, message: String) = toolError(
+            handle, code, message, code, failureCode = code.lowercase().takeUnless { name == TOOL_CLOSE_APP },
+        )
+
         val validationError = try {
             McpSessionArgs.validate(name, args)
         } catch (e: McpTypedOpError) {
-            return toolError(handleArg(args), e.code, e.message, e.code)
+            return sessionError(handleArg(args), e.code, e.message)
         }
         validationError?.let { message ->
             if (name == TOOL_START_SESSION) {
                 runCatching { sessionStartRefusal?.invoke(args, message) }
             }
-            return toolError(handleArg(args), "invalid_params", message, "invalid_params")
+            return sessionError(handleArg(args), "invalid_params", message)
         }
         val handle = if (name == TOOL_START_SESSION) null else McpSessionArgs.runHandle(args)
         if (handle != null) {
             val snap = sessionResults?.snapshot(handle)
-                ?: return toolError(handle, "unknown_handle", "unknown runHandle", "unknown_handle")
+                ?: return sessionError(handle, "unknown_handle", "unknown runHandle")
             if (snap.status.terminal && name != TOOL_FINISH_RUN) {
-                return toolError(handle, "session_ended", "session already ${snap.status.wire}", "session_ended")
+                return sessionError(handle, "session_ended", "session already ${snap.status.wire}")
             }
         }
         return try {
             ToolOutcome(handle, "ok", toolOk(checkNotNull(sessionOps)(name, args)))
         } catch (e: McpTypedOpError) {
-            toolError(handle, e.code, e.message, e.code)
+            sessionError(handle, e.code, e.message)
         } catch (e: Exception) {
-            toolError(handle, "operation_failed", "$name failed (${e.javaClass.simpleName})", "operation_failed")
+            sessionError(handle, "operation_failed", "$name failed (${e.javaClass.simpleName})")
         }
     }
 
@@ -398,7 +402,13 @@ class McpHandler(
         put("isError", false)
     }
 
-    private fun toolError(handle: String?, outcome: String, message: String, code: String? = null): ToolOutcome {
+    private fun toolError(
+        handle: String?,
+        outcome: String,
+        message: String,
+        code: String? = null,
+        failureCode: String? = null,
+    ): ToolOutcome {
         val prefix = code?.takeIf { CODE_RE.matches(it) }?.let { "[$it] " } ?: ""
         return ToolOutcome(handle, outcome, buildJsonObject {
             putJsonArray("content") {
@@ -408,6 +418,7 @@ class McpHandler(
                 })
             }
             put("isError", true)
+            if (failureCode != null) put("failureCode", failureCode)
         })
     }
 

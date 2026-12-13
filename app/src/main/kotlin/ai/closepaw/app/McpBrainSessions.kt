@@ -69,11 +69,25 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.put
 import org.json.JSONArray
 import org.json.JSONObject
+
+private const val UNSPECIFIED_FAILURE = "unspecified"
+
+internal fun JsonObjectBuilder.putSessionActionOutput(
+    tool: String,
+    result: ToolCallResult,
+    output: String,
+) {
+    put("output", output)
+    if (tool != McpHandler.TOOL_CLOSE_APP && result is ToolCallResult.Error) {
+        put("failureCode", result.code ?: (result.exception as? McpTypedOpError)?.code?.lowercase() ?: UNSPECIFIED_FAILURE)
+    }
+}
 
 internal class AgentServiceBrainSessions(
     private val serviceProvider: () -> AgentService?,
@@ -867,6 +881,7 @@ internal class AgentServiceBrainSessions(
                         } else {
                             put("status", "failed")
                             put("error", "action_exception")
+                            put("failureCode", (e as? McpTypedOpError)?.code?.lowercase() ?: UNSPECIFIED_FAILURE)
                             put("exception", e.javaClass.simpleName)
                         }
                     }
@@ -1033,6 +1048,7 @@ internal class AgentServiceBrainSessions(
                 put("tool", name)
                 put("status", "failed")
                 put("error", error)
+                put("failureCode", error)
                 put("miniObservation", JsonNull)
                 if (note != null) put("captureNote", note)
             }
@@ -1194,7 +1210,7 @@ internal class AgentServiceBrainSessions(
             put("runHandle", brain.handle)
             put("status", status)
             put("tool", name)
-            put("output", if (name == McpHandler.TOOL_TYPE_TEXT) {
+            putSessionActionOutput(name, result, if (name == McpHandler.TOOL_TYPE_TEXT) {
                 val length = McpSessionArgs.text(args).length
                 if (result is ToolCallResult.Success) "typed $length chars" else "requested $length chars"
             } else output.take(500))

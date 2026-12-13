@@ -1,6 +1,8 @@
 package ai.closepaw.tool
 
 import com.google.common.truth.Truth.assertThat
+import ai.closepaw.app.putSessionActionOutput
+import ai.closepaw.mcp.McpTypedOpError
 import ai.closepaw.protocol.ApprovalMode
 import ai.closepaw.protocol.ApprovalDecision
 import ai.closepaw.protocol.AppTier
@@ -16,6 +18,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Test
@@ -140,8 +144,12 @@ class ToolRouterTest {
         val packageName = "com.twitter.android"
         val apps = listOf(AppInfo("com.example.decoy", packageName), AppInfo(packageName, "X"))
 
-        val exact = openApp(packageName, apps, exactPackageName = packageName)
-        assertThat((exact as ToolCallResult.Success).output).isEqualTo("Launched X ($packageName)")
+        val exact = openApp(packageName, apps, exactPackageName = packageName) as ToolCallResult.Success
+        val envelope = buildJsonObject {
+            putSessionActionOutput("open_app", exact, exact.output)
+        }
+        assertThat(envelope.containsKey("failureCode")).isFalse()
+        assertThat(envelope["output"]).isEqualTo(JsonPrimitive("Launched X ($packageName)"))
 
         val legacy = openApp(packageName, apps)
         assertThat((legacy as ToolCallResult.Success).output)
@@ -159,15 +167,48 @@ class ToolRouterTest {
             packageName to AppInfo("com.example.unrelated", "Unrelated"),
         )
         for ((query, app) in fallbackCases) {
-            val result = openApp(query, listOf(app), exactPackageName = query)
-            assertThat((result as ToolCallResult.Error).error).isEqualTo("App not found: '$query'.")
+            val result = openApp(query, listOf(app), exactPackageName = query) as ToolCallResult.Error
+            val envelope = buildJsonObject {
+                putSessionActionOutput("open_app", result, result.error)
+            }
+            assertThat(envelope["failureCode"]).isEqualTo(JsonPrimitive("not_found"))
+            assertThat(envelope["output"]).isEqualTo(JsonPrimitive("App not found: '$query'."))
         }
 
         val installed = openApp(
             packageName, listOf(AppInfo(packageName, "X")), exactPackageName = packageName,
             launchResult = ActionResult.Failure("launch refused"),
+        ) as ToolCallResult.Error
+        val envelope = buildJsonObject {
+            putSessionActionOutput("open_app", installed, installed.error)
+        }
+        assertThat(envelope["failureCode"]).isEqualTo(JsonPrimitive("unspecified"))
+        assertThat(envelope["output"]).isEqualTo(JsonPrimitive("Failed to launch 'X': launch refused"))
+    }
+
+    @Test
+    fun `legacy app miss preserves its output and carries not found`() = runTest {
+        val result = openApp("Missing app", emptyList()) as ToolCallResult.Error
+        val envelope = buildJsonObject {
+            putSessionActionOutput("open_app", result, result.error)
+        }
+
+        assertThat(envelope["failureCode"]).isEqualTo(JsonPrimitive("not_found"))
+        assertThat(envelope["output"]).isEqualTo(
+            JsonPrimitive("App not found: 'Missing app'. No similar apps found on this device.")
         )
-        assertThat((installed as ToolCallResult.Error).error).isEqualTo("Failed to launch 'X': launch refused")
+    }
+
+    @Test
+    fun `session action output passes through a typed tap error`() {
+        val error = McpTypedOpError("capture_unavailable", "Screen unavailable")
+        val result = ToolCallResult.Error("tap-call", error.message, error)
+        val envelope = buildJsonObject {
+            putSessionActionOutput("tap", result, result.error)
+        }
+
+        assertThat(envelope["failureCode"]).isEqualTo(JsonPrimitive("capture_unavailable"))
+        assertThat(envelope["output"]).isEqualTo(JsonPrimitive("Screen unavailable"))
     }
 
     private suspend fun openApp(

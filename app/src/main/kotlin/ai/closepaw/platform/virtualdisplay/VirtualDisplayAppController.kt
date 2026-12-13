@@ -9,6 +9,7 @@ import android.util.Log
 import android.view.Display
 import ai.closepaw.platform.ActionResult
 import ai.closepaw.platform.AppInfo
+import ai.closepaw.platform.AppLaunchFailureCode
 import ai.closepaw.platform.AppManager
 import ai.closepaw.browser.setup.ChromeFlagDeepLink
 import kotlinx.coroutines.Dispatchers
@@ -108,17 +109,20 @@ internal class VirtualDisplayAppController(
                         val mainTaskIds = withContext(Dispatchers.IO) {
                                 shizuku.rootTaskIdsOnDisplay(Display.DEFAULT_DISPLAY, packageName)
                         } ?: return ActionResult.Failure(
-                                "Could not verify main-display tasks for an isolated session: $packageName"
+                                "Could not verify main-display tasks for an isolated session: $packageName",
+                                AppLaunchFailureCode.UNVERIFIABLE,
                         )
                         if (mainTaskIds.isNotEmpty()) {
                                 val canDuplicate = withContext(Dispatchers.IO) {
                                         canLaunchInSeparateTask(packageName)
                                 } ?: return ActionResult.Failure(
-                                        "Could not verify the launch activity for an isolated session: $packageName"
+                                        "Could not verify the launch activity for an isolated session: $packageName",
+                                        AppLaunchFailureCode.UNVERIFIABLE,
                                 )
                                 if (!canDuplicate) {
                                         return ActionResult.Failure(
-                                                "App is open on the main display; refusing to move it for an isolated session: $packageName"
+                                                "App is open on the main display; refusing to move it for an isolated session: $packageName",
+                                                AppLaunchFailureCode.OWNER_ON_MAIN_DISPLAY,
                                         )
                                 }
                                 forceNewTask = true
@@ -140,7 +144,7 @@ internal class VirtualDisplayAppController(
                                 launchApp(packageName, displayId, forceNewTask || newTask)
                         }
                 } catch (e: LaunchRefusedException) {
-                        ActionResult.Failure(e.reason)
+                        ActionResult.Failure(e.reason, e.code)
                 }
         }
 
@@ -170,7 +174,8 @@ internal class VirtualDisplayAppController(
                                 val launchIntent =
                                         service.packageManager.getLaunchIntentForPackage(packageName)
                                                 ?: return@withContext ActionResult.Failure(
-                                                        "App not found or not launchable: $packageName"
+                                                        "App not found or not launchable: $packageName",
+                                                        AppLaunchFailureCode.NOT_LAUNCHABLE,
                                                 )
 
                                 val component = launchIntent.component?.flattenToShortString()
@@ -186,12 +191,14 @@ internal class VirtualDisplayAppController(
                                         if (!strictIsolation) return false
                                         val tasks = shizuku.rootTaskIdsOnDisplay(Display.DEFAULT_DISPLAY, packageName)
                                                 ?: throw LaunchRefusedException(
-                                                        "Could not revalidate main-display tasks for an isolated launch"
+                                                        "Could not revalidate main-display tasks for an isolated launch",
+                                                        AppLaunchFailureCode.UNVERIFIABLE,
                                                 )
                                         if (tasks.isEmpty()) return false
                                         if (canLaunchInSeparateTask(packageName) != true) {
                                                 throw LaunchRefusedException(
-                                                        "App is open on the main display; refusing to move it for an isolated session: $packageName"
+                                                        "App is open on the main display; refusing to move it for an isolated session: $packageName",
+                                                        AppLaunchFailureCode.OWNER_ON_MAIN_DISPLAY,
                                                 )
                                         }
                                         return true
@@ -240,7 +247,7 @@ internal class VirtualDisplayAppController(
                                 verifyLaunchSurfaced(packageName, displayId)?.let { return@withContext it }
                                 ActionResult.Success(dispatchedMessage)
                         } catch (e: LaunchRefusedException) {
-                                ActionResult.Failure(e.reason)
+                                ActionResult.Failure(e.reason, e.code)
                         } catch (e: Exception) {
                                 Log.e(TAG, "Failed to launch $packageName on display $displayId", e)
                                 ActionResult.Failure("Failed to launch $packageName: ${e.message}")
@@ -295,14 +302,19 @@ internal class VirtualDisplayAppController(
                 if (isDispatchCancelled?.invoke() == true) {
                         return ActionResult.Cancelled(cancelledMessage)
                 }
-                val message = when (LaunchSurfacing.failureKind(sawTargetTask, sawReadableObservation)) {
-                        LaunchSurfacingFailure.NEVER_APPEARED ->
-                                "Launch delivered but $packageName never appeared on display $displayId"
-                        LaunchSurfacingFailure.NOT_BROUGHT_TO_FRONT ->
-                                "Launch delivered but $packageName did not come to the front on display $displayId"
-                        LaunchSurfacingFailure.UNVERIFIABLE ->
-                                "Launch delivered but surfacing of $packageName on display $displayId could not be verified"
+                return when (LaunchSurfacing.failureKind(sawTargetTask, sawReadableObservation)) {
+                        LaunchSurfacingFailure.NEVER_APPEARED -> ActionResult.Failure(
+                                "Launch delivered but $packageName never appeared on display $displayId",
+                                AppLaunchFailureCode.LAUNCH_NOT_SURFACED,
+                        )
+                        LaunchSurfacingFailure.NOT_BROUGHT_TO_FRONT -> ActionResult.Failure(
+                                "Launch delivered but $packageName did not come to the front on display $displayId",
+                                AppLaunchFailureCode.LAUNCH_NOT_SURFACED,
+                        )
+                        LaunchSurfacingFailure.UNVERIFIABLE -> ActionResult.Failure(
+                                "Launch delivered but surfacing of $packageName on display $displayId could not be verified",
+                                AppLaunchFailureCode.UNVERIFIABLE,
+                        )
                 }
-                return ActionResult.Failure(message)
         }
 }

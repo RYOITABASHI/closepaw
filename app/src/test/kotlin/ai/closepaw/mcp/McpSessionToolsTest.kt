@@ -440,6 +440,19 @@ class McpSessionToolsTest {
     }
 
     @Test
+    fun tapPreservesTypedFailureCodeAndErrorText() {
+        val handler = handler(
+            sessionOps = { _, _ -> throw McpTypedOpError("virtual_display_lost", "Display lost") },
+            sessionResults = FakeExternalResults().apply { markRunning("live") },
+        )
+        val result = call(handler, session(handler), "tap", """{"runHandle":"live","elementIndex":0}""")
+
+        assertError("virtual_display_lost", result)
+        assertEquals(JsonPrimitive("virtual_display_lost"), result["failureCode"])
+        assertEquals("Error: [virtual_display_lost] Display lost", content(result))
+    }
+
+    @Test
     fun stageCAccessorsPreserveTextAndApplyDefaultsAndNormalization() {
         fun validated(name: String, input: String): JsonObject {
             val args = Json.parseToJsonElement(input).jsonObject
