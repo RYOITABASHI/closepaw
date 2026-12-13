@@ -121,9 +121,22 @@ If the app is not found, suggestions will be provided.
 }
 
 /** The installed-app lookup and selection for a single open_app call. */
-class OpenAppResolution internal constructor(internal val apps: List<AppInfo>, internal val match: AppInfo?)
+class OpenAppResolution internal constructor(
+    internal val apps: List<AppInfo>,
+    internal val match: AppInfo?,
+    internal val exactPackageName: String? = null,
+)
 
-internal fun resolveOpenApp(appName: String, apps: List<AppInfo>): OpenAppResolution {
+internal fun resolveOpenApp(
+    appName: String,
+    apps: List<AppInfo>,
+    exactPackageName: String? = null,
+): OpenAppResolution {
+    if (exactPackageName != null) {
+        val match = apps.find { it.packageName.equals(exactPackageName, ignoreCase = true) }
+        return OpenAppResolution(apps, match, exactPackageName)
+    }
+
     val searchTerm = appName.lowercase().trim()
     val aliasPackage = AppAliases.PACKAGE_MAP[searchTerm]
     val match = apps.find { it.label.equals(appName, ignoreCase = true) }
@@ -165,16 +178,20 @@ private class OpenAppInvocation(
         val resolution = context.externalOpenAppResolution.takeIf { context.externalDriver }
             ?: resolveOpenApp(appName, context.platform.getInstalledApps())
         val match = resolution.match
-        val argumentFingerprint = goalFingerprint(appName)
+        val exactPackageName = resolution.exactPackageName
+        val argumentFingerprint = goalFingerprint(exactPackageName ?: appName)
 
         if (match == null) {
+            Log.w(TAG, "App not found (argument $argumentFingerprint)")
+            if (exactPackageName != null) {
+                return ToolExecutionResult.Failure("App not found: '$exactPackageName'.")
+            }
             val suggestions = findSimilarApps(appName.lowercase().trim(), resolution.apps)
             val suggestionText = if (suggestions.isNotEmpty()) {
                 "Similar apps: ${suggestions.joinToString(", ")}. Try again with the correct name."
             } else {
                 "No similar apps found on this device."
             }
-            Log.w(TAG, "App not found (argument $argumentFingerprint)")
             return ToolExecutionResult.Failure(
                 "App not found: '$appName'. $suggestionText"
             )

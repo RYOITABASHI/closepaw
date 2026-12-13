@@ -4,8 +4,11 @@ import com.google.common.truth.Truth.assertThat
 import ai.closepaw.protocol.ApprovalMode
 import ai.closepaw.protocol.ApprovalDecision
 import ai.closepaw.protocol.AppTier
+import ai.closepaw.platform.ActionResult
 import ai.closepaw.platform.AppInfo
 import ai.closepaw.test.FakeAndroidPlatform
+import ai.closepaw.tool.impl.OpenAppTool
+import ai.closepaw.tool.impl.resolveOpenApp
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -130,6 +133,58 @@ class ToolRouterTest {
 
         assertThat(result).isInstanceOf(ToolCallResult.Success::class.java)
         assertThat(approvalPackageName).isEqualTo("com.android.chrome")
+    }
+
+    @Test
+    fun `exact package pre-resolution bypasses label collisions through dispatch`() = runTest {
+        val packageName = "com.twitter.android"
+        val apps = listOf(AppInfo("com.example.decoy", packageName), AppInfo(packageName, "X"))
+
+        val exact = openApp(packageName, apps, exactPackageName = packageName)
+        assertThat((exact as ToolCallResult.Success).output).isEqualTo("Launched X ($packageName)")
+
+        val legacy = openApp(packageName, apps)
+        assertThat((legacy as ToolCallResult.Success).output)
+            .isEqualTo("Launched $packageName (com.example.decoy)")
+    }
+
+    @Test
+    fun `exact package misses stay not found through dispatch`() = runTest {
+        val packageName = "com.twitter.android"
+        val fallbackCases = listOf(
+            packageName to AppInfo("com.example.label", packageName),
+            packageName to AppInfo("com.example.substring", "App for $packageName"),
+            packageName to AppInfo("$packageName.extra", "Package substring"),
+            "browser" to AppInfo("com.android.chrome", "Chrome"),
+            packageName to AppInfo("com.example.unrelated", "Unrelated"),
+        )
+        for ((query, app) in fallbackCases) {
+            val result = openApp(query, listOf(app), exactPackageName = query)
+            assertThat((result as ToolCallResult.Error).error).isEqualTo("App not found: '$query'.")
+        }
+
+        val installed = openApp(
+            packageName, listOf(AppInfo(packageName, "X")), exactPackageName = packageName,
+            launchResult = ActionResult.Failure("launch refused"),
+        )
+        assertThat((installed as ToolCallResult.Error).error).isEqualTo("Failed to launch 'X': launch refused")
+    }
+
+    private suspend fun openApp(
+        query: String,
+        apps: List<AppInfo>,
+        exactPackageName: String? = null,
+        launchResult: ActionResult = ActionResult.Success(),
+    ): ToolCallResult {
+        val registry = ToolRegistry().apply { register(OpenAppTool()) }
+        val router = ToolRouter(registry, PolicyEngine(ApprovalMode.AUTO_APPROVE, defaultClassifier()))
+        val platform = FakeAndroidPlatform(installedApps = apps, launchResult = launchResult)
+        val context = SimpleToolRouterContext(
+            platform,
+            external = true,
+            openAppResolution = resolveOpenApp(query, apps, exactPackageName),
+        )
+        return router.execute("open_app", JSONObject().put("app_name", query), context)
     }
 
     @Test
