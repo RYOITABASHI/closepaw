@@ -88,15 +88,19 @@ internal class ShizukuActivityTaskTransport(
                 }
         }
 
-        fun homeRootTaskIdsOnDisplay(displayId: Int): Set<Int> {
-                if (displayId < 0) return emptySet()
+        fun homeRootTaskIdsOnDisplay(displayId: Int, requireConfirmed: Boolean = false): Set<Int>? {
+                if (displayId < 0) return if (requireConfirmed) null else emptySet()
                 return try {
-                        getAllRootTaskInfosOnDisplay(activityTaskManagerProxy(), displayId)
-                                .filter { windowConfigurationValue(it, "getActivityType") == ACTIVITY_TYPE_HOME }
-                                .mapTo(mutableSetOf(), ::rootTaskId)
+                        val homeTaskIds = mutableSetOf<Int>()
+                        for (info in getAllRootTaskInfosOnDisplay(activityTaskManagerProxy(), displayId)) {
+                                val activityType = windowConfigurationValue(info, "getActivityType")
+                                if (activityType == null && requireConfirmed) return null
+                                if (activityType == ACTIVITY_TYPE_HOME) homeTaskIds += rootTaskId(info)
+                        }
+                        homeTaskIds
                 } catch (e: Exception) {
                         Log.w(TAG, "home root task query failed: displayId=$displayId err=${e.summary()}")
-                        emptySet()
+                        if (requireConfirmed) null else emptySet()
                 }
         }
 

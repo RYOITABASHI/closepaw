@@ -235,8 +235,8 @@ class ShizukuClient {
         return if (unconfirmed) -1 else removed
     }
 
-    internal fun homeRootTaskIdsOnDisplay(displayId: Int): Set<Int> =
-            activityTaskTransport.homeRootTaskIdsOnDisplay(displayId)
+    internal fun homeRootTaskIdsOnDisplay(displayId: Int, requireConfirmed: Boolean = false): Set<Int>? =
+            activityTaskTransport.homeRootTaskIdsOnDisplay(displayId, requireConfirmed)
 
     private val lastRootTaskSource = ThreadLocal<ServedSource?>()
 

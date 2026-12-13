@@ -28,6 +28,131 @@ import org.junit.Test
 class VirtualDisplayPlatformStopTest {
 
     @Test
+    fun `close app removes only unprotected matching root tasks on the leased display`() = runTest {
+        val displayId = 112
+        val packageName = "com.example.app"
+        val shizuku = mockk<ShizukuClient>(relaxed = true)
+        val platform = platform(service(), shizuku, preserveMainDisplayTasks = true)
+        setState(platform, VdState.Running(displayId, mockk(relaxed = true)))
+        val restorerField = VirtualDisplayPlatform::class.java.getDeclaredField("mainDisplayTasks")
+        restorerField.isAccessible = true
+        val restorer = restorerField.get(platform) as MainDisplayTaskRestorer
+        val guardField = MainDisplayTaskRestorer::class.java.getDeclaredField("guard")
+        guardField.isAccessible = true
+        (guardField.get(restorer) as MainDisplayTaskGuard).observeMain(listOf(DisplayTask(40, packageName)))
+        every { shizuku.rootTaskIdsOnDisplay(displayId, packageName) } returns setOf(40, 41, 42)
+        every { shizuku.homeRootTaskIdsOnDisplay(displayId, requireConfirmed = true) } returns setOf(41)
+        every { shizuku.removeRootTask(42) } returns true
+
+        val result = platform.removeAppTasks(packageName)
+
+        assertThat(result.outcome).isEqualTo("removed")
+        assertThat(result.removedCount).isEqualTo(1)
+        assertThat(result.protectedCount).isEqualTo(2)
+        assertThat(result.failedCount).isEqualTo(0)
+        verify(exactly = 1) { shizuku.rootTaskIdsOnDisplay(any(), any()) }
+        verify(exactly = 1) { shizuku.removeRootTask(42) }
+        verify(exactly = 0) { shizuku.removeRootTask(match { it != 42 }) }
+    }
+
+    @Test
+    fun `close app reports absent protected and unverifiable roots without writing`() = runTest {
+        val displayId = 112
+        val packageName = "com.example.app"
+        val shizuku = mockk<ShizukuClient>(relaxed = true)
+        val platform = platform(service(), shizuku)
+        setState(platform, VdState.Running(displayId, mockk(relaxed = true)))
+        every { shizuku.rootTaskIdsOnDisplay(displayId, packageName) } returnsMany
+                listOf(emptySet(), setOf(41), null, setOf(41))
+        every { shizuku.homeRootTaskIdsOnDisplay(displayId, requireConfirmed = true) } returnsMany
+                listOf(setOf(41), null)
+
+        assertThat(platform.removeAppTasks(packageName).outcome).isEqualTo("no_tasks_found")
+        val protected = platform.removeAppTasks(packageName)
+        assertThat(protected.outcome).isEqualTo("protected_tasks")
+        assertThat(protected.protectedCount).isEqualTo(1)
+        repeat(2) {
+            assertThat(platform.removeAppTasks(packageName).outcome).isEqualTo("task_query_failed")
+        }
+        verify(exactly = 0) { shizuku.removeRootTask(any()) }
+    }
+
+    @Test
+    fun `close app counts partial and complete removal failures`() = runTest {
+        val displayId = 112
+        val packageName = "com.example.app"
+        val shizuku = mockk<ShizukuClient>(relaxed = true)
+        val platform = platform(service(), shizuku)
+        setState(platform, VdState.Running(displayId, mockk(relaxed = true)))
+        every { shizuku.rootTaskIdsOnDisplay(displayId, packageName) } returns setOf(41, 42)
+        every { shizuku.homeRootTaskIdsOnDisplay(displayId, requireConfirmed = true) } returns emptySet()
+        every { shizuku.removeRootTask(41) } returnsMany listOf(true, false)
+        every { shizuku.removeRootTask(42) } returns false
+
+        val partial = platform.removeAppTasks(packageName)
+        assertThat(partial.outcome).isEqualTo("partially_removed")
+        assertThat(partial.removedCount).isEqualTo(1)
+        assertThat(partial.failedCount).isEqualTo(1)
+        val failed = platform.removeAppTasks(packageName)
+        assertThat(failed.outcome).isEqualTo("removal_failed")
+        assertThat(failed.removedCount).isEqualTo(0)
+        assertThat(failed.failedCount).isEqualTo(2)
+    }
+
+    @Test
+    fun `close app stops dispatching removals when its session ends`() = runTest {
+        val displayId = 112
+        val packageName = "com.example.app"
+        var cancelled = false
+        val shizuku = mockk<ShizukuClient>(relaxed = true)
+        val platform = platform(service(), shizuku, isDispatchCancelled = { cancelled })
+        setState(platform, VdState.Running(displayId, mockk(relaxed = true)))
+        every { shizuku.rootTaskIdsOnDisplay(displayId, packageName) } returns setOf(41, 42)
+        every { shizuku.homeRootTaskIdsOnDisplay(displayId, requireConfirmed = true) } returns emptySet()
+        every { shizuku.removeRootTask(41) } answers {
+            cancelled = true
+            true
+        }
+
+        val result = platform.removeAppTasks(packageName)
+
+        assertThat(result.outcome).isEqualTo("session_inactive")
+        assertThat(result.removedCount).isEqualTo(1)
+        assertThat(result.failedCount).isEqualTo(0)
+        verify(exactly = 0) { shizuku.removeRootTask(42) }
+    }
+
+    @Test
+    fun `home task lookup distinguishes unknown activity type from no home task for close`() {
+        val displayId = 112
+        val proxy = ShizukuActivityTaskTransportTest.FakeActivityTaskManagerProxy(
+            infosByDisplay = mapOf(displayId to listOf(ShizukuActivityTaskTransportTest.RootTaskInfo(41))),
+        )
+        val transport = ShizukuActivityTaskTransport { proxy }
+
+        assertThat(transport.homeRootTaskIdsOnDisplay(displayId, requireConfirmed = true)).isNull()
+        assertThat(transport.homeRootTaskIdsOnDisplay(displayId)).isEmpty()
+    }
+
+    @Test
+    fun `display id accessor reports the current display and close refuses a non-running display`() = runTest {
+        val reader = mockk<ImageReader>(relaxed = true)
+        val shizuku = mockk<ShizukuClient>(relaxed = true)
+        val platform = platform(service(), shizuku)
+
+        assertThat(platform.currentDisplayId()).isNull()
+        setState(platform, VdState.Running(112, reader))
+        assertThat(platform.currentDisplayId()).isEqualTo(112)
+        setState(platform, VdState.Draining(113, reader))
+        assertThat(platform.currentDisplayId()).isEqualTo(113)
+        assertThat(platform.removeAppTasks("com.example.app").outcome).isEqualTo("display_unavailable")
+        setState(platform, VdState.Broken("binder died", 113, reader))
+        assertThat(platform.currentDisplayId()).isNull()
+        verify(exactly = 0) { shizuku.rootTaskIdsOnDisplay(any(), any()) }
+        verify(exactly = 0) { shizuku.removeRootTask(any()) }
+    }
+
+    @Test
     fun `stop without a home task cleans VD tasks after surface reset and before release`() = runTest {
         val displayId = 112
         val imageReader = mockk<ImageReader>(relaxed = true)
@@ -344,7 +469,9 @@ class VirtualDisplayPlatformStopTest {
 
     private fun platform(
             service: AccessibilityService,
-            shizuku: ShizukuClient
+            shizuku: ShizukuClient,
+            preserveMainDisplayTasks: Boolean = false,
+            isDispatchCancelled: (() -> Boolean)? = null,
     ): VirtualDisplayPlatform {
         every { shizuku.homeRootTaskIdsOnDisplay(any()) } returns emptySet()
         return VirtualDisplayPlatform(
@@ -357,8 +484,9 @@ class VirtualDisplayPlatformStopTest {
                                     densityDpi = 440,
                                     density = 2.75f
                             ),
-                    sessionConfig = SessionConfig(),
-                    traceRecorder = NoopTraceRecorder
+                    sessionConfig = SessionConfig(preserveMainDisplayTasks = preserveMainDisplayTasks),
+                    traceRecorder = NoopTraceRecorder,
+                    isDispatchCancelled = isDispatchCancelled,
             )
     }
 
