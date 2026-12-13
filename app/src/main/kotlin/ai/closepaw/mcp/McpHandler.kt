@@ -784,8 +784,17 @@ class McpHandler(
                     putJsonArray("enum") { add(JsonPrimitive("back")) }
                 }
             })
-            add(sessionTool(TOOL_OPEN_APP, "Opens an app.", "appName") {
+            add(sessionTool(
+                TOOL_OPEN_APP, "Opens an app. Supply appName or packageName. packageName takes precedence.",
+                requiredAnyOf = listOf("appName", "packageName"),
+            ) {
                 put("appName", stringProp("Name of the app to open."))
+                putJsonObject("packageName") {
+                    put("type", "string")
+                    put("description", "Exact Android package name of the app to open.")
+                    put("minLength", 1)
+                    put("maxLength", McpSessionArgs.MAX_PACKAGE_NAME_CHARS)
+                }
             })
             add(sessionTool(
                 TOOL_CLOSE_APP, "Closes an app on the session display, preserving protected tasks.", "packageName",
@@ -823,6 +832,7 @@ class McpHandler(
             name: String,
             description: String,
             vararg required: String,
+            requiredAnyOf: List<String> = emptyList(),
             properties: JsonObjectBuilder.() -> Unit,
         ) = buildJsonObject {
             put("name", name)
@@ -836,6 +846,13 @@ class McpHandler(
                 putJsonArray("required") {
                     if (name != TOOL_START_SESSION) add(JsonPrimitive("runHandle"))
                     required.forEach { add(JsonPrimitive(it)) }
+                }
+                if (requiredAnyOf.isNotEmpty()) {
+                    putJsonArray("anyOf") {
+                        requiredAnyOf.forEach { key ->
+                            add(buildJsonObject { putJsonArray("required") { add(JsonPrimitive(key)) } })
+                        }
+                    }
                 }
                 put("additionalProperties", false)
             }

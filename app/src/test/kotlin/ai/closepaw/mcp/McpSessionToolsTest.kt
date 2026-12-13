@@ -54,6 +54,57 @@ class McpSessionToolsTest {
     }
 
     @Test
+    fun openAppAcceptsEitherTargetAndValidatesExactPackage() {
+        val accepted = mutableListOf<JsonObject>()
+        val handler = handler(
+            sessionResults = FakeExternalResults().apply { markRunning("valid") },
+            sessionOps = { name, args ->
+                assertEquals("open_app", name)
+                accepted += args
+                buildJsonObject {}
+            },
+        )
+        val schema = tools(handler).getValue("open_app").getValue("inputSchema").jsonObject
+        assertEquals(listOf(JsonPrimitive("runHandle")), schema.getValue("required").jsonArray)
+        assertEquals(JsonPrimitive(false), schema["additionalProperties"])
+        val targetRequirements = schema.getValue("anyOf").jsonArray.map {
+            it.jsonObject.getValue("required").jsonArray.single().jsonPrimitive.content
+        }
+        assertEquals(listOf("appName", "packageName"), targetRequirements)
+        val properties = schema.getValue("properties").jsonObject
+        assertEquals(setOf("runHandle", "appName", "packageName"), properties.keys)
+        val packageProperty = properties.getValue("packageName").jsonObject
+        assertEquals(JsonPrimitive("string"), packageProperty["type"])
+        assertEquals(JsonPrimitive(255), packageProperty["maxLength"])
+
+        val headers = session(handler)
+        val invalidPackages = listOf(JsonPrimitive(""), JsonPrimitive("  "), JsonPrimitive(7),
+            JsonPrimitive("a".repeat(256)), Json.parseToJsonElement("null"), JsonObject(emptyMap()))
+        for (invalid in invalidPackages) {
+            val args = """{"runHandle":"valid","appName":"Notes","packageName":$invalid}"""
+            assertError("invalid_params", call(handler, headers, "open_app", args))
+        }
+        for (args in listOf(
+            """{"runHandle":"valid"}""",
+            """{"runHandle":"valid","appName":" "}""",
+            """{"runHandle":"valid","packageName":"com.example.notes","displayId":0}""",
+        )) {
+            assertError("invalid_params", call(handler, headers, "open_app", args))
+        }
+
+        val valid = listOf(
+            """{"runHandle":"valid","appName":"Notes"}""",
+            """{"runHandle":"valid","packageName":"com.example.notes"}""",
+            """{"runHandle":"valid","appName":"Other","packageName":"com.example.notes"}""",
+            """{"runHandle":"valid","packageName":"${"a".repeat(255)}"}""",
+        )
+        for (args in valid) {
+            assertEquals(JsonPrimitive(false), call(handler, headers, "open_app", args)["isError"])
+        }
+        assertEquals(valid.map { Json.parseToJsonElement(it) }, accepted)
+    }
+
+    @Test
     fun closeAppRequiresAnExactPackageArgumentAndUsesOnlyLiveSessionHandles() {
         val handle = "brain-running"
         val ended = "brain-ended"

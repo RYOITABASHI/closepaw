@@ -968,7 +968,7 @@ internal class AgentServiceBrainSessions(
                 "system_button" to button
             }
             McpHandler.TOOL_OPEN_APP -> {
-                val app = McpSessionArgs.appName(args)
+                val app = McpSessionArgs.packageNameOrNull(args) ?: McpSessionArgs.appName(args)
                 params.put("app_name", app)
                 "open_app" to "app:${goalFingerprint(app)}"
             }
@@ -1054,7 +1054,11 @@ internal class AgentServiceBrainSessions(
             matches
         } else null
         val openAppResolution = if (name == McpHandler.TOOL_OPEN_APP) {
-            resolveOpenApp(params.getString("app_name").trim(), services.platform.getInstalledApps())
+            resolveOpenApp(
+                params.getString("app_name").trim(),
+                services.platform.getInstalledApps(),
+                exactPackageName = McpSessionArgs.packageNameOrNull(args),
+            )
         } else null
         val guardTarget = openAppResolution?.match?.let { "package:${it.packageName}" } ?: target
         val context = SimpleToolRouterContext(
