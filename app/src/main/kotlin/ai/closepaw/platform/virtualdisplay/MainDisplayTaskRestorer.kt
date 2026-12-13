@@ -88,7 +88,7 @@ internal class MainDisplayTaskRestorer(
     suspend fun <T> aroundLaunch(
             packageName: String,
             vdDisplayId: Int,
-            launchGate: ((List<DisplayTask>) -> String?)? = null,
+            launchGate: (suspend (List<DisplayTask>) -> String?)? = null,
             launch: suspend (newTask: Boolean) -> T,
     ): T =
             mutex.withLock {

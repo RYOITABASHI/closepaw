@@ -1,6 +1,7 @@
 package ai.closepaw.platform.virtualdisplay
 
 import android.accessibilityservice.AccessibilityService
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
@@ -46,6 +47,8 @@ internal class VirtualDisplayAppController(
                 withContext(Dispatchers.IO) { shizuku.removeRootTask(taskId) }
 
         private val mainDisplayTaskReader by lazy { MainDisplayTaskReader(service, shizuku) }
+
+        private data class Launcher(val intent: Intent, val component: ComponentName?)
 
         /** Root tasks on the main display, the one in front first; null when unreadable. */
         suspend fun mainDisplayTasks(): List<ShizukuActivityTaskTransport.RootTask>? =
@@ -108,6 +111,15 @@ internal class VirtualDisplayAppController(
                 alreadyInForeground: Boolean = false,
         ): ActionResult {
                 val displayId = displayIdProvider()
+                val target = LaunchTargetBinding(
+                        packageName,
+                        resolve = {
+                                service.packageManager.getLaunchIntentForPackage(packageName)
+                                        ?.let { Launcher(it, it.component) }
+                        },
+                        identify = { it.component?.flattenToShortString()?.launchIdentity() },
+                )
+                val canDuplicate = lazy { target.target?.component?.let(::canLaunchInSeparateTask) }
                 var forceNewTask = false
                 if (strictIsolation || refuseIfOnMainDisplay) {
                         val mainTaskIds = withContext(Dispatchers.IO) {
@@ -120,13 +132,13 @@ internal class VirtualDisplayAppController(
                                 if (refuseIfOnMainDisplay) return ActionResult.Failure(
                                         callerVetoMessage(packageName), AppLaunchFailureCode.OWNER_ON_MAIN_DISPLAY,
                                 )
-                                val canDuplicate = withContext(Dispatchers.IO) {
-                                        canLaunchInSeparateTask(packageName)
+                                val duplicable = withContext(Dispatchers.IO) {
+                                        canDuplicate.value
                                 } ?: return ActionResult.Failure(
                                         "Could not verify the launch activity for an isolated session: $packageName",
                                         AppLaunchFailureCode.UNVERIFIABLE,
                                 )
-                                if (!canDuplicate) {
+                                if (!duplicable) {
                                         return ActionResult.Failure(
                                                 "App is open on the main display; refusing to move it for an isolated session: $packageName",
                                                 AppLaunchFailureCode.OWNER_ON_MAIN_DISPLAY,
@@ -138,7 +150,7 @@ internal class VirtualDisplayAppController(
                 if (alreadyInForeground) return ActionResult.Success("App is already in the foreground")
                 return try {
                         val restorer = mainDisplayTasks ?: return launchApp(
-                                packageName, displayId, forceNewTask, refuseIfOnMainDisplay,
+                                packageName, displayId, forceNewTask, refuseIfOnMainDisplay, target, canDuplicate,
                         )
                         restorer.aroundLaunch(
                                 packageName,
@@ -146,12 +158,15 @@ internal class VirtualDisplayAppController(
                                 launchGate = if (strictIsolation || refuseIfOnMainDisplay) { mainTasks ->
                                         if (mainTasks.none { it.packageName == packageName }) null
                                         else if (refuseIfOnMainDisplay) callerVetoMessage(packageName)
-                                        else if (canLaunchInSeparateTask(packageName) != true) {
+                                        else if (withContext(Dispatchers.IO) { canDuplicate.value } != true) {
                                                 "App is open on the main display; refusing to move it for an isolated session: $packageName"
                                         } else null
                                 } else null,
                         ) { newTask ->
-                                launchApp(packageName, displayId, forceNewTask || newTask, refuseIfOnMainDisplay)
+                                launchApp(
+                                        packageName, displayId, forceNewTask || newTask, refuseIfOnMainDisplay,
+                                        target, canDuplicate,
+                                )
                         }
                 } catch (e: LaunchRefusedException) {
                         ActionResult.Failure(e.reason, e.code)
@@ -161,11 +176,18 @@ internal class VirtualDisplayAppController(
         private fun callerVetoMessage(packageName: String): String =
                 "App is currently on the main display; launch refused by the caller's veto: $packageName"
 
-        private fun canLaunchInSeparateTask(packageName: String): Boolean? {
-                val pm = service.packageManager
-                val component = pm.getLaunchIntentForPackage(packageName)?.component ?: return null
+        private fun String.launchIdentity(): LaunchComponent? {
+                val separator = indexOf('/')
+                if (separator <= 0 || separator == lastIndex) return null
+                val packageName = substring(0, separator)
+                val shortClassName = substring(separator + 1)
+                val className = if (shortClassName.startsWith('.')) packageName + shortClassName else shortClassName
+                return LaunchComponent(packageName, className)
+        }
+
+        private fun canLaunchInSeparateTask(component: ComponentName): Boolean? {
                 val activity = try {
-                        pm.getActivityInfo(component, 0)
+                        service.packageManager.getActivityInfo(component, 0)
                 } catch (_: PackageManager.NameNotFoundException) {
                         return null
                 }
@@ -186,18 +208,24 @@ internal class VirtualDisplayAppController(
                 displayId: Int,
                 newTask: Boolean,
                 refuseIfOnMainDisplay: Boolean,
+                target: LaunchTargetBinding<Launcher>,
+                canDuplicate: Lazy<Boolean?>,
         ): ActionResult {
                 return withContext(Dispatchers.IO) {
                         var shellLaunchAttempted = false
                         try {
-                                val launchIntent =
-                                        service.packageManager.getLaunchIntentForPackage(packageName)
-                                                ?: return@withContext ActionResult.Failure(
-                                                        "App not found or not launchable: $packageName",
-                                                        AppLaunchFailureCode.NOT_LAUNCHABLE,
-                                                )
+                                val launchIntent = target.target?.intent ?: return@withContext ActionResult.Failure(
+                                        "App not found or not launchable: $packageName",
+                                        AppLaunchFailureCode.NOT_LAUNCHABLE,
+                                )
 
-                                val component = launchIntent.component?.flattenToShortString()
+                                fun verifyDispatchComponent(candidate: String?) {
+                                        target.dispatchFailure(candidate?.launchIdentity())?.let {
+                                                throw LaunchRefusedException(it.reason, checkNotNull(it.code))
+                                        }
+                                }
+
+                                val component = launchIntent.component
                                 val shizukuAvailable = shizuku.isAvailable()
                                 Log.d(
                                         TAG,
@@ -220,7 +248,7 @@ internal class VirtualDisplayAppController(
                                                         AppLaunchFailureCode.OWNER_ON_MAIN_DISPLAY,
                                                 )
                                         }
-                                        if (canLaunchInSeparateTask(packageName) != true) {
+                                        if (canDuplicate.value != true) {
                                                 throw LaunchRefusedException(
                                                         "App is open on the main display; refusing to move it for an isolated session: $packageName",
                                                         AppLaunchFailureCode.OWNER_ON_MAIN_DISPLAY,
@@ -233,12 +261,14 @@ internal class VirtualDisplayAppController(
                                 if (component != null && shizukuAvailable) {
                                         Log.d(TAG, "Launching $component on display $displayId via shell")
                                         val mustDuplicate = requiresSeparateTask()
+                                        val flattenedComponent = component.flattenToShortString()
+                                        verifyDispatchComponent(flattenedComponent)
                                         val cmd =
                                                 arrayOf(
                                                         "am",
                                                         "start",
                                                         "-n",
-                                                        component,
+                                                        flattenedComponent,
                                                         "--display",
                                                         "$displayId"
                                                 ) + (if (newTask || mustDuplicate) arrayOf("--activity-multiple-task") else emptyArray<String>())
@@ -248,7 +278,7 @@ internal class VirtualDisplayAppController(
                                         shellLaunchAttempted = true
                                         val code = shizuku.executeShellCommand(cmd)
                                         if (code == 0) {
-                                                dispatchedMessage = "Launched $component on display $displayId (shell)"
+                                                dispatchedMessage = "Launched $flattenedComponent on display $displayId (shell)"
                                         } else {
                                                 Log.w(
                                                         TAG,
@@ -266,11 +296,13 @@ internal class VirtualDisplayAppController(
                                         if (isDispatchCancelled?.invoke() == true) {
                                                 return@withContext ActionResult.Cancelled("Cancelled before launch")
                                         }
+                                        verifyDispatchComponent(launchIntent.component?.flattenToShortString())
                                         shizuku.launchOnDisplay(service, launchIntent, displayId)
                                         dispatchedMessage = "Launched $packageName on display $displayId (intent)"
                                 }
 
-                                verifyLaunchSurfaced(packageName, displayId)?.let { return@withContext it }
+                                verifyLaunchSurfaced(checkNotNull(target.component).packageName, displayId)
+                                        ?.let { return@withContext it }
                                 ActionResult.Success(dispatchedMessage)
                         } catch (e: LaunchRefusedException) {
                                 // Keep restoration tracking after a shell launch attempt, even if
