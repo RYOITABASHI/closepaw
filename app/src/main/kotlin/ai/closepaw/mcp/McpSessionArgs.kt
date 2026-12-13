@@ -22,7 +22,7 @@ object McpSessionArgs {
         McpHandler.TOOL_SWIPE to setOf("runHandle", "fromX", "fromY", "toX", "toY", "durationMs"),
         McpHandler.TOOL_TYPE_TEXT to setOf("runHandle", "text", "clearFirst"),
         McpHandler.TOOL_SYSTEM_BUTTON to setOf("runHandle", "button"),
-        McpHandler.TOOL_OPEN_APP to setOf("runHandle", "appName", "packageName"),
+        McpHandler.TOOL_OPEN_APP to setOf("runHandle", "appName", "packageName", "refuseIfOnMainDisplay"),
         McpHandler.TOOL_CLOSE_APP to setOf("runHandle", "packageName"),
         McpHandler.TOOL_WAIT to setOf("runHandle", "durationMs"),
         McpHandler.TOOL_FINISH_RUN to setOf("runHandle", "summary", "outcome"),
@@ -61,12 +61,12 @@ object McpSessionArgs {
                     ?: optionalBoolean(args, "clearFirst")
             McpHandler.TOOL_SYSTEM_BUTTON ->
                 if (normalizedButton(args) != "back") "button must be back" else null
-            McpHandler.TOOL_OPEN_APP -> when {
+            McpHandler.TOOL_OPEN_APP -> (when {
                 "packageName" !in args -> requiredNonBlank(args, "appName", BrainSessionLimits.MAX_APP_NAME_CHARS)
                 else -> requiredNonBlank(args, "packageName", MAX_PACKAGE_NAME_CHARS)
                     ?: if ("appName" in args) requiredNonBlank(args, "appName", BrainSessionLimits.MAX_APP_NAME_CHARS)
                     else null
-            }
+            }) ?: optionalBoolean(args, "refuseIfOnMainDisplay")
             McpHandler.TOOL_CLOSE_APP -> requiredNonBlank(args, "packageName", MAX_PACKAGE_NAME_CHARS)
             McpHandler.TOOL_WAIT ->
                 if ("durationMs" in args && integer(args, "durationMs", BrainSessionLimits.MAX_WAIT_MS) == null) {
@@ -112,6 +112,7 @@ object McpSessionArgs {
     fun clearFirst(args: JsonObject): Boolean = args["clearFirst"] == JsonPrimitive(true)
     fun button(args: JsonObject): String = checkNotNull(normalizedButton(args))
     fun appName(args: JsonObject): String = checkNotNull(string(args, "appName"))
+    fun refuseIfOnMainDisplay(args: JsonObject): Boolean = args["refuseIfOnMainDisplay"] == JsonPrimitive(true)
     fun packageName(args: JsonObject): String = checkNotNull(packageNameOrNull(args))
     internal fun packageNameOrNull(args: JsonObject): String? = string(args, "packageName")
     fun durationMs(args: JsonObject): Long = integer(args, "durationMs", BrainSessionLimits.MAX_WAIT_MS) ?: 1_000L

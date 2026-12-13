@@ -800,6 +800,11 @@ class McpHandler(
                 requiredAnyOf = listOf("appName", "packageName"),
             ) {
                 put("appName", stringProp("Name of the app to open."))
+                putJsonObject("refuseIfOnMainDisplay") {
+                    put("type", "boolean")
+                    put("default", false)
+                    put("description", "Refuse to launch if the app has a root task on the main display.")
+                }
                 putJsonObject("packageName") {
                     put("type", "string")
                     put("description", "Exact Android package name of the app to open.")

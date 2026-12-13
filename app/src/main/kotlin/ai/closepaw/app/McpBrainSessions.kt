@@ -985,6 +985,9 @@ internal class AgentServiceBrainSessions(
             McpHandler.TOOL_OPEN_APP -> {
                 val app = McpSessionArgs.packageNameOrNull(args) ?: McpSessionArgs.appName(args)
                 params.put("app_name", app)
+                if (McpSessionArgs.refuseIfOnMainDisplay(args)) {
+                    params.put("refuseIfOnMainDisplay", true)
+                }
                 "open_app" to "app:${goalFingerprint(app)}"
             }
             McpHandler.TOOL_WAIT -> {

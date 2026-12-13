@@ -72,7 +72,10 @@ class McpSessionToolsTest {
         }
         assertEquals(listOf("appName", "packageName"), targetRequirements)
         val properties = schema.getValue("properties").jsonObject
-        assertEquals(setOf("runHandle", "appName", "packageName"), properties.keys)
+        assertEquals(setOf("runHandle", "appName", "packageName", "refuseIfOnMainDisplay"), properties.keys)
+        val vetoProperty = properties.getValue("refuseIfOnMainDisplay").jsonObject
+        assertEquals(JsonPrimitive("boolean"), vetoProperty["type"])
+        assertEquals(JsonPrimitive(false), vetoProperty["default"])
         val packageProperty = properties.getValue("packageName").jsonObject
         assertEquals(JsonPrimitive("string"), packageProperty["type"])
         assertEquals(JsonPrimitive(255), packageProperty["maxLength"])
@@ -92,9 +95,17 @@ class McpSessionToolsTest {
             assertError("invalid_params", call(handler, headers, "open_app", args))
         }
 
+        for (invalid in listOf("\"true\"", "1", "null", "{}", "[]")) {
+            val args = """{"runHandle":"valid","appName":"Notes","refuseIfOnMainDisplay":$invalid}"""
+            assertError("invalid_params", call(handler, headers, "open_app", args))
+        }
+
         val valid = listOf(
             """{"runHandle":"valid","appName":"Notes"}""",
             """{"runHandle":"valid","packageName":"com.example.notes"}""",
+            """{"runHandle":"valid","appName":"Notes","refuseIfOnMainDisplay":true}""",
+            """{"runHandle":"valid","packageName":"com.example.notes","refuseIfOnMainDisplay":true}""",
+            """{"runHandle":"valid","packageName":"com.example.notes","refuseIfOnMainDisplay":false}""",
             """{"runHandle":"valid","appName":"Other","packageName":"com.example.notes"}""",
             """{"runHandle":"valid","packageName":"${"a".repeat(255)}"}""",
         )
@@ -102,6 +113,8 @@ class McpSessionToolsTest {
             assertEquals(JsonPrimitive(false), call(handler, headers, "open_app", args)["isError"])
         }
         assertEquals(valid.map { Json.parseToJsonElement(it) }, accepted)
+        assertEquals(listOf(false, false, true, true, false, false, false),
+            accepted.map(McpSessionArgs::refuseIfOnMainDisplay))
     }
 
     @Test
