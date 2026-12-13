@@ -3,6 +3,7 @@ package ai.closepaw.tool.impl
 import android.util.Log
 import ai.closepaw.app.goalFingerprint
 import ai.closepaw.platform.AppInfo
+import ai.closepaw.platform.AppLaunchFailureCode
 import ai.closepaw.platform.ActionResult
 import ai.closepaw.protocol.AppTier
 import ai.closepaw.tool.action.buildObservation
@@ -184,7 +185,10 @@ private class OpenAppInvocation(
         if (match == null) {
             Log.w(TAG, "App not found (argument $argumentFingerprint)")
             if (exactPackageName != null) {
-                return ToolExecutionResult.Failure("App not found: '$exactPackageName'.")
+                return ToolExecutionResult.Failure(
+                    "App not found: '$exactPackageName'.",
+                    code = AppLaunchFailureCode.NOT_FOUND,
+                )
             }
             val suggestions = findSimilarApps(appName.lowercase().trim(), resolution.apps)
             val suggestionText = if (suggestions.isNotEmpty()) {
@@ -193,7 +197,8 @@ private class OpenAppInvocation(
                 "No similar apps found on this device."
             }
             return ToolExecutionResult.Failure(
-                "App not found: '$appName'. $suggestionText"
+                "App not found: '$appName'. $suggestionText",
+                code = AppLaunchFailureCode.NOT_FOUND,
             )
         }
 
@@ -205,7 +210,8 @@ private class OpenAppInvocation(
         if (classifier != null && classifier.classify(targetPackage) == AppTier.BLOCKED) {
             Log.w(TAG, "Denied open_app to BLOCKED package: $targetPackage")
             return ToolExecutionResult.Failure(
-                "Cannot open '${match.label}': app is blocked by security policy."
+                "Cannot open '${match.label}': app is blocked by security policy.",
+                code = AppLaunchFailureCode.TIER_BLOCKED,
             )
         }
 
@@ -248,7 +254,8 @@ private class OpenAppInvocation(
                 )
             }
             is ActionResult.Failure -> ToolExecutionResult.Failure(
-                "Failed to launch '${match.label}': ${result.reason}"
+                "Failed to launch '${match.label}': ${result.reason}",
+                code = result.code,
             )
             else -> ToolExecutionResult.Failure("Unexpected result: $result")
         }

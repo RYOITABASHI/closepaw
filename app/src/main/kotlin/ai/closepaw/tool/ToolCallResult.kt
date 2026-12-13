@@ -26,7 +26,8 @@ sealed class ToolCallResult {
     data class Error(
         override val callId: String,
         val error: String,
-        val exception: Throwable? = null
+        val exception: Throwable? = null,
+        val code: String? = null
     ) : ToolCallResult()
     
     /**

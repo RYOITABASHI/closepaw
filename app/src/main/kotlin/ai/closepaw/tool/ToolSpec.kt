@@ -129,7 +129,8 @@ sealed interface ToolExecutionResult {
     /** Execution failed */
     data class Failure(
         val error: String,
-        val exception: Throwable? = null
+        val exception: Throwable? = null,
+        val code: String? = null
     ) : ToolExecutionResult
     
     /** Execution was cancelled */
