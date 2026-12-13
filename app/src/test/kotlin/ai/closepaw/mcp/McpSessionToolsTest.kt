@@ -43,7 +43,7 @@ class McpSessionToolsTest {
     fun advertisesSessionToolsOnlyWithAnInjectedOperation() {
         val baseTools = setOf("run_goal", "get_run_result", "stop_run", "closepaw_status")
         val sessionTools = setOf("start_session", "observe", "tap", "tap_at", "swipe", "type_text", "system_button",
-            "open_app", "wait", "finish_run")
+            "open_app", "close_app", "wait", "finish_run")
         assertEquals(baseTools, tools(handler()).keys)
         val enabled = tools(handler(sessionOps = { _, _ -> error("Unexpected dispatch") }))
         assertEquals(baseTools + sessionTools, enabled.keys)
@@ -51,6 +51,51 @@ class McpSessionToolsTest {
             val schema = enabled.getValue(name).getValue("inputSchema").jsonObject
             assertEquals(name, JsonPrimitive(false), schema["additionalProperties"])
         }
+    }
+
+    @Test
+    fun closeAppRequiresAnExactPackageArgumentAndUsesOnlyLiveSessionHandles() {
+        val handle = "brain-running"
+        val ended = "brain-ended"
+        val calls = mutableListOf<String>()
+        val handler = handler(
+            sessionResults = FakeExternalResults().apply {
+                markRunning(handle)
+                complete(ended, McpRunRegistry.Status.COMPLETED, "done")
+            },
+            sessionOps = { name, args ->
+                assertEquals("close_app", name)
+                assertEquals(handle, McpSessionArgs.runHandle(args))
+                calls += McpSessionArgs.packageName(args)
+                buildJsonObject { put("removedCount", 2) }
+            },
+        )
+        val schema = tools(handler).getValue("close_app").getValue("inputSchema").jsonObject
+        val required = listOf("runHandle", "packageName")
+        assertEquals(required.map(::JsonPrimitive), schema.getValue("required").jsonArray)
+        val properties = schema.getValue("properties").jsonObject
+        assertEquals(required.toSet(), properties.keys)
+        for (key in required) {
+            assertEquals(JsonPrimitive("string"), properties.getValue(key).jsonObject["type"])
+        }
+
+        val headers = session(handler)
+        for (args in listOf(
+            """{"runHandle":"$handle"}""",
+            """{"runHandle":"$handle","packageName":" "}""",
+            """{"runHandle":"$handle","packageName":42}""",
+            """{"packageName":"com.example.app"}""",
+            """{"runHandle":"$handle","packageName":"com.example.app","displayId":0}""",
+        )) {
+            assertError("invalid_params", call(handler, headers, "close_app", args))
+        }
+        for ((invalidHandle, code) in listOf("missing" to "unknown_handle", ended to "session_ended")) {
+            val args = """{"runHandle":"$invalidHandle","packageName":"com.example.app"}"""
+            assertError(code, call(handler, headers, "close_app", args))
+        }
+        val result = call(handler, headers, "close_app", """{"runHandle":"$handle","packageName":"com.example.app"}""")
+        assertEquals(JsonPrimitive(2), payload(result)["removedCount"])
+        assertEquals(listOf("com.example.app"), calls)
     }
 
     @Test

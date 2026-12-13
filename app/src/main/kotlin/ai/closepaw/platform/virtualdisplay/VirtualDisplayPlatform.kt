@@ -236,6 +236,10 @@ class VirtualDisplayPlatform(
             else -> Display.INVALID_DISPLAY
         }
     }
+
+    internal fun currentDisplayId(): Int? =
+            displayIdProvider().takeIf { it > Display.DEFAULT_DISPLAY }
+
     private val imageReaderProvider: () -> ImageReader? = {
         when (val s = arbiter.state) {
             is VdState.Running -> s.imageReader
@@ -840,17 +844,26 @@ class VirtualDisplayPlatform(
     private suspend fun removeRootTasksBeforeRelease(displayId: Int) {
         if (keepTasksOnStop) return
         try {
-            // Displaced user tasks that could not be moved back are kept: releasing the display
-            // then hands them to display 0 instead of destroying them.
             val protectedTaskIds = mainDisplayTasks?.protectedTaskIds().orEmpty()
             withContext(NonCancellable + Dispatchers.IO) {
-                // Keep Home until release so removing the last task cannot restart Home on display 0.
-                val homeTaskIds = shizuku.homeRootTaskIdsOnDisplay(displayId)
-                shizuku.removeRootTasksOnDisplay(displayId, protectedTaskIds + homeTaskIds)
+                val keepIds = taskIdsProtectedFromRemoval(displayId, protectedTaskIds = protectedTaskIds)
+                shizuku.removeRootTasksOnDisplay(displayId, keepIds.orEmpty())
             }
         } catch (e: Exception) {
             Log.w(TAG, "VD task cleanup before release failed; continuing teardown", e)
         }
+    }
+
+    private fun taskIdsProtectedFromRemoval(
+            displayId: Int,
+            requireConfirmedHome: Boolean = false,
+            protectedTaskIds: Set<Int> = mainDisplayTasks?.protectedTaskIds().orEmpty(),
+    ): Set<Int>? {
+        // Releasing the display hands displaced user tasks back to display 0. Keep Home until
+        // release so removing the last task cannot restart Home on display 0.
+        val homeTaskIds = shizuku.homeRootTaskIdsOnDisplay(displayId, requireConfirmedHome)
+        if (requireConfirmedHome && homeTaskIds == null) return null
+        return protectedTaskIds + homeTaskIds.orEmpty()
     }
 
     /**
@@ -1467,6 +1480,71 @@ class VirtualDisplayPlatform(
             false
         }
     }
+
+    internal data class AppTaskRemoval(
+            val outcome: String,
+            val removedCount: Int = 0,
+            val protectedCount: Int = 0,
+            val failedCount: Int = 0,
+    )
+
+    /**
+     * Enumerates and removes app tasks under one running-display lease and the restorer's
+     * task-move lock. Android can still move tasks between the query and removal calls.
+     */
+    internal suspend fun removeAppTasks(packageName: String): AppTaskRemoval {
+        return try {
+            arbiter.withRunningLease { running ->
+                if (running.displayId <= Display.DEFAULT_DISPLAY) {
+                    return@withRunningLease AppTaskRemoval("display_unavailable")
+                }
+                val restorer = mainDisplayTasks
+                if (restorer == null) {
+                    removeAppTasksOnDisplay(running, packageName)
+                } else {
+                    restorer.withTaskMovesLocked { removeAppTasksOnDisplay(running, packageName) }
+                }
+            }
+        } catch (e: PlatformNotRunningException) {
+            AppTaskRemoval("display_unavailable")
+        }
+    }
+
+    private suspend fun removeAppTasksOnDisplay(
+            running: VdState.Running,
+            packageName: String,
+    ): AppTaskRemoval =
+            withContext(Dispatchers.IO) {
+                val displayId = running.displayId
+                val taskIds = shizuku.rootTaskIdsOnDisplay(displayId, packageName)
+                        ?: return@withContext AppTaskRemoval("task_query_failed")
+                if (taskIds.isEmpty()) return@withContext AppTaskRemoval("no_tasks_found")
+                val protectedIds = taskIdsProtectedFromRemoval(displayId, requireConfirmedHome = true)
+                        ?: return@withContext AppTaskRemoval("task_query_failed")
+                val removableIds = taskIds - protectedIds
+                val protectedCount = taskIds.size - removableIds.size
+                if (removableIds.isEmpty()) {
+                    return@withContext AppTaskRemoval("protected_tasks", protectedCount = protectedCount)
+                }
+                var removedCount = 0
+                var failedCount = 0
+                for (taskId in removableIds) {
+                    currentCoroutineContext().ensureActive()
+                    if (isDispatchCancelled?.invoke() == true) {
+                        return@withContext AppTaskRemoval("session_inactive", removedCount, protectedCount, failedCount)
+                    }
+                    if (arbiter.state !== running) {
+                        return@withContext AppTaskRemoval("display_unavailable", removedCount, protectedCount, failedCount)
+                    }
+                    if (appController.removeTask(taskId)) removedCount++ else failedCount++
+                }
+                val outcome = when {
+                    failedCount == 0 -> "removed"
+                    removedCount == 0 -> "removal_failed"
+                    else -> "partially_removed"
+                }
+                AppTaskRemoval(outcome, removedCount, protectedCount, failedCount)
+            }
 
     /** Root tasks on the main display, front first; null when unreadable. */
     internal suspend fun mainDisplayTasks(): List<ShizukuActivityTaskTransport.RootTask>? =

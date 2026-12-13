@@ -167,6 +167,9 @@ internal class MainDisplayTaskRestorer(
     /** Tasks the virtual-display cleanup must not remove (displaced, not yet moved back). */
     fun protectedTaskIds(): Set<Int> = synchronized(guard) { guard.protectedTaskIds }
 
+    /** Keep display-0 task tracking and moves stable during session task removal. */
+    suspend fun <T> withTaskMovesLocked(block: suspend () -> T): T = mutex.withLock { block() }
+
     /** A deferred restore is pending ([restoreAtRunEnd]); in memory only, never persisted. */
     fun hasDeferredRestore(): Boolean = synchronized(guard) { guard.isDeferred }
 

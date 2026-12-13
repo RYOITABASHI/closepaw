@@ -216,8 +216,10 @@ internal class AgentServiceBrainSessions(
 
         fun elapsedMs() = SystemClock.elapsedRealtime() - startedAtMs
 
-        fun vdFailure(): String? =
-            (session.getServices().platform as? VirtualDisplayPlatform)?.vdFailure()
+        fun virtualDisplay(): VirtualDisplayPlatform? =
+            session.getServices().platform as? VirtualDisplayPlatform
+
+        fun vdFailure(): String? = virtualDisplay()?.vdFailure()
 
         fun liveVdFailure(): String? =
             if (session.state.value == SessionState.Shutdown) null else vdFailure()
@@ -251,7 +253,7 @@ internal class AgentServiceBrainSessions(
                 return awaitingApproval(brain, it)
             }
         }
-        if (name == McpHandler.TOOL_OBSERVE) {
+        if (name == McpHandler.TOOL_OBSERVE || name == McpHandler.TOOL_CLOSE_APP) {
             if (!brain.mutex.tryLock()) {
                 checkLive(brain)
                 brain.pendingApproval?.let { return awaitingApproval(brain, it) }
@@ -259,7 +261,12 @@ internal class AgentServiceBrainSessions(
             }
             return try {
                 checkLive(brain)
-                observe(brain, McpSessionArgs.includeImage(args))
+                if (name == McpHandler.TOOL_CLOSE_APP) {
+                    brain.pendingApproval?.let { return awaitingApproval(brain, it) }
+                    closeApp(brain, McpSessionArgs.packageName(args))
+                } else {
+                    observe(brain, McpSessionArgs.includeImage(args))
+                }
             } finally {
                 brain.mutex.unlock()
             }
@@ -438,7 +445,7 @@ internal class AgentServiceBrainSessions(
                     ) {
                         throw McpTypedOpError("start_failed", "External session lost its owning service or attachment")
                     }
-                    val display = ready.session.getServices().platform as? VirtualDisplayPlatform
+                    val display = ready.virtualDisplay()
                     if (display != null && !display.canAdmitStartedDisplay()) {
                         throw McpTypedOpError("virtual_display_unavailable", "ClosePaw's virtual display became unavailable")
                     }
@@ -464,6 +471,7 @@ internal class AgentServiceBrainSessions(
                 put("runHandle", ready.handle)
                 put("status", "running")
                 put("stalenessMs", ready.stalenessMs)
+                put("displayId", ready.virtualDisplay()?.currentDisplayId())
             }
         } catch (e: Throwable) {
             val failure = if (e is McpTypedOpError || e is CancellationException || e !is Exception) e
@@ -782,6 +790,7 @@ internal class AgentServiceBrainSessions(
         return buildJsonObject {
             put("runHandle", brain.handle)
             put("status", if (brain.pendingApproval != null) "awaiting_approval" else "working")
+            put("displayId", brain.virtualDisplay()?.currentDisplayId())
             put("actionsExecuted", brain.guard.actionsExecuted)
             put("elapsedMs", brain.elapsedMs())
             put("goalFingerprint", brain.goalFingerprint)
@@ -808,6 +817,26 @@ internal class AgentServiceBrainSessions(
                     })
                 }
             }
+        }
+    }
+
+    private suspend fun closeApp(brain: BrainSession, packageName: String): JsonObject {
+        val result = brain.virtualDisplay()?.removeAppTasks(packageName)
+        val outcome = result?.outcome ?: "display_unavailable"
+        val status = when (outcome) {
+            "removed", "no_tasks_found", "protected_tasks" -> "ok"
+            "display_unavailable", "session_inactive" -> "refused"
+            else -> "failed"
+        }
+        return buildJsonObject {
+            put("runHandle", brain.handle)
+            put("status", status)
+            put("tool", McpHandler.TOOL_CLOSE_APP)
+            put("output", outcome)
+            put("miniObservation", JsonNull)
+            put("removedCount", result?.removedCount ?: 0)
+            put("protectedCount", result?.protectedCount ?: 0)
+            put("failedCount", result?.failedCount ?: 0)
         }
     }
 

@@ -40,7 +40,7 @@ internal class VirtualDisplayAppController(
                 }
         }
 
-        /** Removes one task by id. Callers pass only a task they created. */
+        /** Removes one task by id. The caller must verify its ownership or session-display scope. */
         suspend fun removeTask(taskId: Int): Boolean =
                 withContext(Dispatchers.IO) { shizuku.removeRootTask(taskId) }
 

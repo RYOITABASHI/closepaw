@@ -11,6 +11,7 @@ object McpSessionArgs {
     internal const val MIN_SWIPE_DURATION_MS = 50L
     internal const val MAX_SWIPE_DURATION_MS = 2_000L
     private const val MAX_CORRELATION_CHARS = 128
+    private const val MAX_PACKAGE_NAME_CHARS = 255
     private val jsonNumber = Regex("-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
 
     private val toolKeys = mapOf(
@@ -22,6 +23,7 @@ object McpSessionArgs {
         McpHandler.TOOL_TYPE_TEXT to setOf("runHandle", "text", "clearFirst"),
         McpHandler.TOOL_SYSTEM_BUTTON to setOf("runHandle", "button"),
         McpHandler.TOOL_OPEN_APP to setOf("runHandle", "appName"),
+        McpHandler.TOOL_CLOSE_APP to setOf("runHandle", "packageName"),
         McpHandler.TOOL_WAIT to setOf("runHandle", "durationMs"),
         McpHandler.TOOL_FINISH_RUN to setOf("runHandle", "summary", "outcome"),
     )
@@ -60,6 +62,7 @@ object McpSessionArgs {
             McpHandler.TOOL_SYSTEM_BUTTON ->
                 if (normalizedButton(args) != "back") "button must be back" else null
             McpHandler.TOOL_OPEN_APP -> requiredNonBlank(args, "appName", BrainSessionLimits.MAX_APP_NAME_CHARS)
+            McpHandler.TOOL_CLOSE_APP -> requiredNonBlank(args, "packageName", MAX_PACKAGE_NAME_CHARS)
             McpHandler.TOOL_WAIT ->
                 if ("durationMs" in args && integer(args, "durationMs", BrainSessionLimits.MAX_WAIT_MS) == null) {
                     "durationMs must be an integer between 0 and ${BrainSessionLimits.MAX_WAIT_MS}"
@@ -104,6 +107,7 @@ object McpSessionArgs {
     fun clearFirst(args: JsonObject): Boolean = args["clearFirst"] == JsonPrimitive(true)
     fun button(args: JsonObject): String = checkNotNull(normalizedButton(args))
     fun appName(args: JsonObject): String = checkNotNull(string(args, "appName"))
+    fun packageName(args: JsonObject): String = checkNotNull(string(args, "packageName"))
     fun durationMs(args: JsonObject): Long = integer(args, "durationMs", BrainSessionLimits.MAX_WAIT_MS) ?: 1_000L
     fun includeImage(args: JsonObject): Boolean = args["includeImage"] == JsonPrimitive(true)
     fun summary(args: JsonObject): String = checkNotNull(string(args, "summary"))

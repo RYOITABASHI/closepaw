@@ -470,12 +470,13 @@ class McpHandler(
         const val TOOL_TYPE_TEXT = "type_text"
         const val TOOL_SYSTEM_BUTTON = "system_button"
         const val TOOL_OPEN_APP = "open_app"
+        const val TOOL_CLOSE_APP = "close_app"
         const val TOOL_WAIT = "wait"
         const val TOOL_FINISH_RUN = "finish_run"
 
         private val SESSION_OP_NAMES = setOf(
             TOOL_START_SESSION, TOOL_OBSERVE, TOOL_TAP, TOOL_TAP_AT, TOOL_SWIPE, TOOL_TYPE_TEXT,
-            TOOL_SYSTEM_BUTTON, TOOL_OPEN_APP, TOOL_WAIT, TOOL_FINISH_RUN,
+            TOOL_SYSTEM_BUTTON, TOOL_OPEN_APP, TOOL_CLOSE_APP, TOOL_WAIT, TOOL_FINISH_RUN,
         )
 
         private val CODE_RE = Regex("^[a-z_]{1,40}$|^[A-Z_]{1,40}$")
@@ -785,6 +786,11 @@ class McpHandler(
             })
             add(sessionTool(TOOL_OPEN_APP, "Opens an app.", "appName") {
                 put("appName", stringProp("Name of the app to open."))
+            })
+            add(sessionTool(
+                TOOL_CLOSE_APP, "Closes an app on the session display, preserving protected tasks.", "packageName",
+            ) {
+                put("packageName", stringProp("Exact Android package name of the app to close."))
             })
             add(sessionTool(TOOL_WAIT, "Waits before the next session step.") {
                 putJsonObject("durationMs") {
