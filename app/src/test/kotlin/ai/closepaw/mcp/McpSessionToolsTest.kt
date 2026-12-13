@@ -3,6 +3,8 @@ package ai.closepaw.mcp
 import ai.closepaw.app.ShellyBackgroundRun
 import ai.closepaw.app.ShellyPendingResult
 import ai.closepaw.app.ShellyResultCallback
+import ai.closepaw.platform.virtualdisplay.LaunchComponent
+import ai.closepaw.platform.virtualdisplay.LaunchTargetBinding
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -13,11 +15,72 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class McpSessionToolsTest {
+    @Test
+    fun checkedLauncherCanBeDispatched() {
+        val component = LaunchComponent("example.app", "example.app.Main")
+        val binding = LaunchTargetBinding("example.app", { component }) { it }
+
+        assertNull(binding.dispatchFailure(component.copy()))
+    }
+
+    @Test
+    fun changedLauncherRefusesDispatch() {
+        val component = LaunchComponent("example.app", "example.app.Main")
+        val binding = LaunchTargetBinding("example.app", { component }) { it }
+
+        val candidates = listOf(
+            null,
+            component.copy(activityName = "example.app.Other"),
+            component.copy(packageName = "other.app"),
+        )
+        for (candidate in candidates) {
+            val refusal = checkNotNull(binding.dispatchFailure(candidate))
+            assertEquals("unverifiable", refusal.code)
+            assertTrue(refusal.reason.contains("Launch target changed during dispatch"))
+        }
+        val foreignBinding = LaunchTargetBinding("other.app", { component }) { it }
+        assertEquals("unverifiable", foreignBinding.dispatchFailure(component)?.code)
+    }
+
+    @Test
+    fun launchChecksAndDispatchResolveOnlyOncePerLaunch() {
+        var resolutions = 0
+        fun newLaunch() = LaunchTargetBinding("example.app", {
+            LaunchComponent("example.app", "example.app.Entry${++resolutions}")
+        }) { it }
+
+        val first = newLaunch()
+        assertEquals(0, resolutions)
+        val checked = first.component
+        assertEquals(checked, first.target)
+        assertNull(first.dispatchFailure(first.target))
+        assertNull(first.dispatchFailure(first.target))
+        assertEquals(1, resolutions)
+
+        val second = newLaunch()
+        assertEquals(LaunchComponent("example.app", "example.app.Entry2"), second.component)
+        assertEquals(2, resolutions)
+    }
+
+    @Test
+    fun unresolvedLauncherIsNotLookedUpAgain() {
+        var resolutions = 0
+        val binding = LaunchTargetBinding<LaunchComponent>("example.app", {
+            resolutions++
+            null
+        }) { it }
+
+        assertNull(binding.component)
+        assertNull(binding.target)
+        assertEquals(1, resolutions)
+    }
+
     @Test
     fun retiredRunGoalRefusesBeforeAnyDispatch() {
         val audits = mutableListOf<String>()
