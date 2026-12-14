@@ -14,6 +14,7 @@ internal data class RpcAdbState(
     val generation: Long? = null,
     val lastSuccessAt: Instant? = null,
     val errorCode: String? = null,
+    val trustProbeClassification: String? = null,
 )
 
 internal data class RpcServiceObservation(

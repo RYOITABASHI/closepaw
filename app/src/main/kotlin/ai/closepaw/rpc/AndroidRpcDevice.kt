@@ -2,6 +2,7 @@ package ai.closepaw.rpc
 
 import ai.closepaw.BuildConfig
 import ai.closepaw.adb.AdbShellChannel
+import ai.closepaw.adb.AdbTlsTrust
 import ai.closepaw.adb.discoverAdbPort
 import ai.closepaw.app.AgentService
 import ai.closepaw.app.McpDeviceOps
@@ -159,6 +160,7 @@ internal class AndroidRpcDevice(context: Context) : RpcDevice {
         return RpcAdbState(
             status, paired, channel?.connectionGeneration,
             channel?.portStatus()?.lastSuccessfulAt?.let(Instant::ofEpochMilli), error,
+            trustProbeClassification = channel?.confirmedTrustLoss()?.let { AdbTlsTrust.CERT_REJECTED.name },
         )
     }
 

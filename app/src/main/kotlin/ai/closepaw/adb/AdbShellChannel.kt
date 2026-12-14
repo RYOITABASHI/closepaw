@@ -1,6 +1,7 @@
 package ai.closepaw.adb
 
 import android.content.Context
+import android.util.Log
 import io.github.muntashirakon.adb.AdbConnection
 import io.github.muntashirakon.adb.AdbStream
 import java.io.EOFException
@@ -69,6 +70,36 @@ internal class AdbShellChannel(context: Context) {
             discoveredAt = values["discoveredAt"] as? Long,
             discoverySource = values["discoverySource"] as? String,
         )
+    }
+
+    fun trustProbePort(): Int? = portStatus().let { it.discoveredPort ?: it.lastPort }
+
+    fun confirmedTrustLoss(): AdbTrustLossRecord? {
+        val values = prefs.all
+        val confirmedAtMs = values["trustLossConfirmedAtMs"] as? Long ?: return null
+        val port = (values["trustLossPort"] as? Int).validAdbPort() ?: return null
+        val evidence = values["trustLossEvidence"] as? String ?: return null
+        return AdbTrustLossRecord(confirmedAtMs, port, evidence)
+    }
+
+    /** Serialize diagnosis with connection success so it cannot restore a just-cleared record. */
+    suspend fun diagnoseStrandedTrustLoss(): AdbTrustLossRecord? = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            if (isConnected()) return@withLock null
+            val port = trustProbePort() ?: return@withLock null
+            val identity = AdbConnectionManager.loadExisting(app) ?: return@withLock null
+            val check = checkProbeTrust(port, ::trustProbePort) { AdbTrustProbe.probe(identity, it) }
+            currentCoroutineContext().ensureActive()
+            if (check.outcome != AdbProbeConfirmation.CONFIRMED_TRUST_LOSS) return@withLock null
+            val record = AdbTrustLossRecord(System.currentTimeMillis(), port, check.evidence)
+            val persisted = prefs.edit()
+                .putLong("trustLossConfirmedAtMs", record.confirmedAtMs)
+                .putInt("trustLossPort", record.port)
+                .putString("trustLossEvidence", record.evidence)
+                .commit()
+            if (!persisted) Log.w("AdbShellChannel", "Could not persist confirmed ADB trust loss")
+            record
+        }
     }
 
     suspend fun connectAuto(): Boolean = mutex.withLock {
@@ -183,6 +214,9 @@ internal class AdbShellChannel(context: Context) {
                 prefs.edit()
                     .putInt("lastPort", port)
                     .putLong("lastSuccessfulAt", System.currentTimeMillis())
+                    .remove("trustLossConfirmedAtMs")
+                    .remove("trustLossPort")
+                    .remove("trustLossEvidence")
                     .commit()
             }
             lastConnectionError = null

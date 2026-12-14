@@ -191,6 +191,7 @@ internal object McpServerController {
                     discoveredPort = ports.discoveredPort,
                     discoveredAt = ports.discoveredAt,
                     discoverySource = ports.discoverySource,
+                    lastConnectionError = channel.lastConnectionError,
                 )
             },
             selfUpdate = SelfUpdate.mcpHook(app, channel),

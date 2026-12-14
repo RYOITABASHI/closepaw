@@ -212,6 +212,9 @@ object RpcResidency {
         val fields = mutableMapOf<String, JsonElement>()
         channelState.snapshot?.let { snap ->
             fields["local_adb_state"] = JsonPrimitive(snap.adb.status.name)
+            snap.adb.trustProbeClassification?.let {
+                fields["local_adb_trust_probe_classification"] = JsonPrimitive(it)
+            }
             fields["wireless_debugging_state"] = JsonPrimitive(when {
                 snap.wirelessEnabled != true -> "DISABLED"
                 snap.listenerObserved == true -> "LISTENING"

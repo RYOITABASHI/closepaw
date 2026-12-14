@@ -11,6 +11,7 @@ internal fun RpcAdbState.json() = buildJsonObject {
     put("connection_generation", generation)
     put("last_success_at", lastSuccessAt?.toString())
     put("error_code", errorCode)
+    trustProbeClassification?.let { put("trust_probe_classification", it) }
 }
 
 internal fun RpcDeviceSnapshot.wirelessState() = buildJsonObject {

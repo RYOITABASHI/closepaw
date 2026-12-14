@@ -1942,6 +1942,11 @@ internal class McpMaintenance(
             coDeathEpochDispatches = epochCount,
             coDeathRecent24h = coRecent,
         )
+        if (decision == SelfRestartDecision.SKIP_ADB &&
+            channel.confirmedTrustLoss()?.isReusable(now, channel.trustProbePort()) == true
+        ) {
+            decision = SelfRestartDecision.SKIP_ADB_TRUST_LOSS_STRANDED
+        }
         // Atomically re-confirm idleness and refuse new session starts until this process dies.
         if (decision == SelfRestartDecision.DISPATCH && !engageRestartLatch(SELF_RESTART_HOLD_MS)) {
             decision = SelfRestartDecision.SKIP_ACTIVE_RUNS
@@ -2289,6 +2294,19 @@ internal class McpMaintenance(
         }
         try {
             if (!channel.rediscover()) Log.w(TAG, "ADB rediscovery found no usable port or promotion failed")
+            if (!automaticHealingStopped && channel.paired && !channel.isConnected() && !pingShizukuBinder()) {
+                channel.diagnoseStrandedTrustLoss()?.let {
+                    val decision = SelfRestartDecision.SKIP_ADB_TRUST_LOSS_STRANDED
+                    recordHeal(decision.code, it.evidence)
+                    runCatching {
+                        healEvents.append(JSONObject()
+                            .put("at_ms", it.confirmedAtMs)
+                            .put("decision", decision.name)
+                            .put("reason_code", decision.code)
+                            .put("evidence", it.evidence))
+                    }
+                }
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
