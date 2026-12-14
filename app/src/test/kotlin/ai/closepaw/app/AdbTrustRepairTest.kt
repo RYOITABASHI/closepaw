@@ -1,5 +1,6 @@
 package ai.closepaw.app
 
+import ai.closepaw.adb.AdbTrustLossRecord
 import ai.closepaw.browser.cdp.wireless.AdbCryptoKeyStore
 import ai.closepaw.browser.cdp.wireless.AndroidPubkey
 import com.google.common.truth.Truth.assertThat
@@ -13,6 +14,19 @@ import org.junit.Before
 import org.junit.Test
 
 class AdbTrustRepairTest {
+
+    @Test
+    fun `confirmation is reusable only within one day on the same port`() {
+        val confirmedAt = 1_000L
+        val day = 86_400_000L
+        val record = AdbTrustLossRecord(confirmedAt, 33545, "probe_form=alert_certificate_unknown")
+
+        assertThat(record.isReusable(confirmedAt + day, 33545)).isTrue()
+        assertThat(record.isReusable(confirmedAt + day + 1, 33545)).isFalse()
+        assertThat(record.isReusable(confirmedAt - 1, 33545)).isFalse()
+        assertThat(record.isReusable(confirmedAt, 33546)).isFalse()
+        assertThat(record.isReusable(confirmedAt, null)).isFalse()
+    }
 
     private lateinit var dir: File
 

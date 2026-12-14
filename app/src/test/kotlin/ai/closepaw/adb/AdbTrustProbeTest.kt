@@ -308,6 +308,21 @@ class AdbTrustProbeTest {
     }
 
     @Test
+    fun `confirmation checks the port again after the second probe`() {
+        val port = 33545
+        var resolvedPort = port
+        val targets = mutableListOf<Int>()
+        val result = checkProbeTrust(port, { resolvedPort }) { target ->
+            targets += target
+            if (targets.size == 2) resolvedPort++
+            probeResult(AdbTlsTrust.CERT_REJECTED, "abort_after_cert")
+        }
+
+        assertThat(targets).containsExactly(port, port).inOrder()
+        assertThat(result.outcome).isEqualTo(AdbProbeConfirmation.PORT_CHANGED)
+    }
+
+    @Test
     fun `first probe trusted and inconclusive outcomes pass through`() {
         assertThat(
             confirmProbeTrustLoss(probeResult(AdbTlsTrust.TRUSTED, "handshake_ok"), second = null, portChanged = false),

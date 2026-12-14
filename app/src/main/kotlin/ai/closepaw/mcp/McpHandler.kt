@@ -92,6 +92,7 @@ class McpHandler(
         val discoveredPort: Int? = null,
         val discoveredAt: Long? = null,
         val discoverySource: String? = null,
+        val lastConnectionError: String? = null,
     )
 
     private val tools = JsonArray(buildList {
@@ -345,6 +346,7 @@ class McpHandler(
             putJsonObject("adbChannel") {
                 put("paired", adb.paired)
                 put("connected", adb.connected)
+                put("lastConnectionError", adb.lastConnectionError)
                 put("lastPort", adb.lastPort?.let { JsonPrimitive(it) } ?: JsonNull)
                 put("lastSuccessfulPort", adb.lastPort?.let { JsonPrimitive(it) } ?: JsonNull)
                 put("lastSuccessfulAt", adb.lastSuccessfulAt?.let { JsonPrimitive(it) } ?: JsonNull)

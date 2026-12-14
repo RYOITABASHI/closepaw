@@ -5,9 +5,8 @@ import ai.closepaw.adb.AdbIdentityState
 import ai.closepaw.adb.AdbProbeConfirmation
 import ai.closepaw.adb.AdbShellChannel
 import ai.closepaw.adb.AdbTrustProbe
-import ai.closepaw.adb.AdbTlsTrust
 import ai.closepaw.adb.confirmProbeTrustLoss
-import ai.closepaw.adb.probeAuditEvidence
+import ai.closepaw.adb.checkProbeTrust
 import ai.closepaw.browser.cdp.wireless.AdbPairingClient
 import ai.closepaw.browser.cdp.wireless.AdbWirelessManager
 import ai.closepaw.browser.cdp.wireless.AndroidPubkey
@@ -19,7 +18,9 @@ import java.security.interfaces.RSAPublicKey
 import java.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -114,6 +115,7 @@ internal class AdbTrustRepair(
         val identity = ChannelPairingIdentity(manager.certificate)
         if (!confirmTrustLoss(manager, identity)) return false
 
+        currentCoroutineContext().ensureActive()
         record("adb_trust_repair_attempt")
         if (!pair(identity)) return false
         delay(POST_PAIR_SETTLE_MS)
@@ -140,6 +142,18 @@ internal class AdbTrustRepair(
         manager: AdbConnectionManager,
         identity: PairingIdentity,
     ): Boolean {
+        val prior = channel.confirmedTrustLoss()
+        val port = channel.trustProbePort()
+        if (prior != null && port != null && prior.isReusable(System.currentTimeMillis(), port)) {
+            val check = checkProbeTrust(port, channel::trustProbePort) { AdbTrustProbe.probe(manager, it) }
+            if (check.outcome == AdbProbeConfirmation.CONFIRMED_TRUST_LOSS &&
+                channel.confirmedTrustLoss() == prior && !channel.isConnected() &&
+                prior.isReusable(System.currentTimeMillis(), channel.trustProbePort())
+            ) {
+                record("adb_trust_repair_preconfirmed", check.evidence)
+                return true
+            }
+        }
         val status = try {
             wirelessManager.pubkeyAuthorizationStatus(identity.androidPubkeyBase64())
         } catch (e: CancellationException) {
@@ -158,67 +172,24 @@ internal class AdbTrustRepair(
         }
     }
 
-    /** The port a probe should target right now, re-resolved per call. */
-    private fun resolveProbePort(): Int? {
-        val ports = channel.portStatus()
-        return ports.discoveredPort ?: ports.lastPort
-    }
-
-    /**
-     * The EACCES fallback: `adb_keys` cannot be read, so the diagnostic
-     * probe is the only discriminator. A first probe that completes trusted
-     * or stays inconclusive settles the attempt without pairing (the
-     * inconclusive outcome records the raw observation as audit evidence —
-     * phase, form, exception class, alert, port — so a field failure shows
-     * why the classifier held back). A rejected first probe must reproduce
-     * identically on a second probe against the re-resolved port before it
-     * counts as trust loss; a port that moved in between is NSD rotation
-     * and is treated as transient.
-     */
+    /** The EACCES fallback requires two wire-confirmed rejections on a stable port. */
     private fun confirmTrustLossByProbe(manager: AdbConnectionManager): Boolean {
-        val port = resolveProbePort() ?: run {
+        val port = channel.trustProbePort() ?: run {
             record("adb_trust_repair_no_port")
             return false
         }
-        val first = AdbTrustProbe.probe(manager, port)
-        when (first.trust) {
-            AdbTlsTrust.TRUSTED -> {
-                record("adb_trust_repair_not_needed")
-                return false
-            }
-            AdbTlsTrust.INCONCLUSIVE -> {
-                record("adb_trust_repair_inconclusive", probeAuditEvidence(first, port))
-                return false
-            }
-            AdbTlsTrust.CERT_REJECTED -> Unit
-        }
-        val resolved = resolveProbePort()
-        val portChanged = resolved == null || resolved != port
-        val second = if (portChanged) null else AdbTrustProbe.probe(manager, port)
-        return when (confirmProbeTrustLoss(first, second, portChanged)) {
+        val check = checkProbeTrust(port, channel::trustProbePort) { AdbTrustProbe.probe(manager, it) }
+        return when (check.outcome) {
             AdbProbeConfirmation.CONFIRMED_TRUST_LOSS -> {
-                // The wire evidence that authorized pairing, so the field record
-                // shows the certificate flight left before adbd's verdict.
-                record(
-                    "adb_trust_repair_trust_loss_confirmed",
-                    probeAuditEvidence(checkNotNull(second), port) + " first_form=${first.observation.form}",
-                )
+                record("adb_trust_repair_trust_loss_confirmed", check.evidence)
                 true
             }
-            AdbProbeConfirmation.PORT_CHANGED -> {
-                record(
-                    "adb_trust_repair_inconclusive",
-                    "probe_form=port_changed probe_port=$port resolved_port=${resolved ?: "none"}",
-                )
+            AdbProbeConfirmation.TRUSTED -> {
+                record("adb_trust_repair_not_needed")
                 false
             }
             else -> {
-                val evidence = if (second != null) {
-                    probeAuditEvidence(second, port) + " first_form=${first.observation.form}"
-                } else {
-                    probeAuditEvidence(first, port)
-                }
-                record("adb_trust_repair_inconclusive", evidence)
+                record("adb_trust_repair_inconclusive", check.evidence)
                 false
             }
         }

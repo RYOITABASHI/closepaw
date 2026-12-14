@@ -414,6 +414,7 @@ internal enum class SelfRestartDecision(val code: String) {
     SKIP_ACTIVE_RUNS("active_runs"),
     SKIP_VD_BUSY("vd_busy"),
     SKIP_ADB("adb_unavailable"),
+    SKIP_ADB_TRUST_LOSS_STRANDED("adb_trust_loss_stranded"),
     SKIP_INTERVAL("interval"),
     SKIP_INCIDENT_BUDGET("incident_budget"),
     SKIP_BUDGET("budget"),

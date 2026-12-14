@@ -275,6 +275,30 @@ internal fun confirmProbeTrustLoss(
     }
 }
 
+internal data class AdbProbeCheck(val outcome: AdbProbeConfirmation, val evidence: String)
+
+internal fun checkProbeTrust(
+    port: Int,
+    resolvePort: () -> Int?,
+    probe: (Int) -> AdbProbeResult,
+): AdbProbeCheck {
+    val first = probe(port)
+    var resolved = resolvePort()
+    val second = if (first.trust == AdbTlsTrust.CERT_REJECTED && resolved == port) {
+        probe(port).also { resolved = resolvePort() }
+    } else {
+        null
+    }
+    val outcome = confirmProbeTrustLoss(first, second, portChanged = resolved != port)
+    val evidence = when {
+        outcome == AdbProbeConfirmation.PORT_CHANGED ->
+            "probe_form=port_changed probe_port=$port resolved_port=${resolved ?: "none"}"
+        second != null -> probeAuditEvidence(second, port) + " first_form=${first.observation.form}"
+        else -> probeAuditEvidence(first, port)
+    }
+    return AdbProbeCheck(outcome, evidence)
+}
+
 /**
  * The audit evidence recorded with an inconclusive probe outcome, so a field
  * failure shows *why* the classifier held back: phase reached, stable form,

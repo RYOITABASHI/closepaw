@@ -2,6 +2,7 @@ package ai.closepaw.rpc
 
 import com.google.common.truth.Truth.assertThat
 import java.io.File
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Test
 
 /**
@@ -13,6 +14,20 @@ import org.junit.Test
  * revisit the design, not to edit the test away.
  */
 class RpcAdbSeparationTest {
+
+    @Test
+    fun `ADB state serializes trust diagnosis alongside the connection error`() {
+        val state = RpcAdbState(
+            RpcAdbStatus.FAILED,
+            errorCode = "CONNECT_FAILED",
+            trustProbeClassification = "CERT_REJECTED",
+        )
+
+        assertThat(state.json()["error_code"]).isEqualTo(JsonPrimitive("CONNECT_FAILED"))
+        assertThat(state.json()["trust_probe_classification"]).isEqualTo(JsonPrimitive("CERT_REJECTED"))
+        assertThat(state.copy(trustProbeClassification = null).json().containsKey("trust_probe_classification"))
+            .isFalse()
+    }
 
     private val residencySources = listOf(
         "RpcResidency.kt",

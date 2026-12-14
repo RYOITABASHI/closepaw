@@ -14,7 +14,9 @@ import org.junit.Test
 class McpStatusTest {
     @Test
     fun reportsBindLimboAndIndependentPortObservations() {
-        val status = status(McpHandler.AdbStatus(true, false, 37001, 123L, 37002, 456L, "nsd"))
+        val status = status(
+            McpHandler.AdbStatus(true, false, 37001, 123L, 37002, 456L, "nsd", "CONNECT_FAILED"),
+        )
         assertEquals(JsonPrimitive(true), status["virtualDisplayReady"])
         assertFalse(status.containsKey("shizukuReady"))
         assertEquals(JsonPrimitive(false), status["accessibilityReady"])
@@ -29,11 +31,13 @@ class McpStatusTest {
         assertEquals(JsonPrimitive(37002), adb["discoveredPort"])
         assertEquals(JsonPrimitive(456L), adb["discoveredAt"])
         assertEquals(JsonPrimitive("nsd"), adb["discoverySource"])
+        assertEquals(JsonPrimitive("CONNECT_FAILED"), adb["lastConnectionError"])
     }
 
     @Test
     fun absentPortObservationsAreExplicitNulls() {
         val adb = status(McpHandler.AdbStatus(false, false, null)).getValue("adbChannel").jsonObject
+        assertEquals(JsonNull, adb["lastConnectionError"])
         for (key in listOf("lastPort", "lastSuccessfulPort", "lastSuccessfulAt", "discoveredPort", "discoveredAt", "discoverySource")) {
             assertEquals(key, JsonNull, adb[key])
         }
