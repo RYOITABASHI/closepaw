@@ -11,7 +11,9 @@ import java.net.Socket
 import java.net.SocketException
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
@@ -36,6 +38,10 @@ class McpHttpServer(
     private var parsePool: ThreadPoolExecutor? = null
     private var stopPool: ThreadPoolExecutor? = null
 
+    @Volatile private var clients: McpSocketRegistry? = null
+    private var reaper: ScheduledExecutorService? = null
+
+    val inFlightCount: Int get() = clients?.size ?: 0
     val isRunning: Boolean get() = serverSocket?.isClosed == false
 
     /** The bound port (useful when started with port 0), or -1 when stopped. */
@@ -63,11 +69,19 @@ class McpHttpServer(
         val stopExecutor = ThreadPoolExecutor(
             1, 1, 30, TimeUnit.SECONDS, ArrayBlockingQueue(4),
         ) { r -> Thread(r, "closepaw-mcp-stop").apply { isDaemon = true } }
+        val registry = McpSocketRegistry()
+        clients = registry
+        reaper = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "closepaw-mcp-reaper").apply { isDaemon = true }
+        }.apply {
+            val period = McpSocketDeadlines.SWEEP_MS
+            scheduleWithFixedDelay({ registry.reap() }, period, period, TimeUnit.MILLISECONDS)
+        }
         serverSocket = socket
         pool = executor
         parsePool = parser
         stopPool = stopExecutor
-        acceptThread = Thread({ acceptLoop(socket, parser, executor, stopExecutor) }, "closepaw-mcp-accept").apply {
+        acceptThread = Thread({ acceptLoop(socket, parser, executor, stopExecutor, registry) }, "closepaw-mcp-accept").apply {
             isDaemon = true
             start()
         }
@@ -81,20 +95,16 @@ class McpHttpServer(
         }
         serverSocket = null
         acceptThread = null
-        shutdown(parsePool)
-        shutdown(pool)
-        shutdown(stopPool)
+        clients?.stop()
+        clients = null
+        reaper?.shutdownNow()
+        reaper = null
+        parsePool?.shutdownNow()
+        pool?.shutdownNow()
+        stopPool?.shutdownNow()
         parsePool = null
         pool = null
         stopPool = null
-    }
-
-    private class SocketJob(val client: Socket, private val action: () -> Unit) : Runnable {
-        override fun run() = action()
-    }
-
-    private fun shutdown(executor: ThreadPoolExecutor?) {
-        executor?.shutdownNow()?.forEach { closeQuietly((it as SocketJob).client) }
     }
 
     private fun acceptLoop(
@@ -102,6 +112,7 @@ class McpHttpServer(
         parser: ThreadPoolExecutor,
         executor: ThreadPoolExecutor,
         stopExecutor: ThreadPoolExecutor,
+        registry: McpSocketRegistry,
     ) {
         while (!socket.isClosed) {
             val client = try {
@@ -112,15 +123,21 @@ class McpHttpServer(
                 onError("accept failed: ${e.javaClass.simpleName}")
                 continue
             }
+            if (!registry.register(client)) break
             try {
-                parser.execute(SocketJob(client) { serve(client, executor, stopExecutor) })
+                parser.execute { serve(client, executor, stopExecutor, registry) }
             } catch (e: RejectedExecutionException) {
-                closeQuietly(client)
+                registry.release(client)
             }
         }
     }
 
-    private fun serve(client: Socket, executor: ThreadPoolExecutor, stopExecutor: ThreadPoolExecutor) {
+    private fun serve(
+        client: Socket,
+        executor: ThreadPoolExecutor,
+        stopExecutor: ThreadPoolExecutor,
+        registry: McpSocketRegistry,
+    ) {
         var handedOff = false
         try {
             withRequestErrors(client) {
@@ -128,15 +145,19 @@ class McpHttpServer(
                 val input = BufferedInputStream(client.getInputStream())
                 when (val parsed = readRequest(input)) {
                     is Parsed.Ok -> {
-                        val job = SocketJob(client) { respond(client, parsed.request) }
-                        if (isStopRequest(parsed.request)) {
+                        val name = McpStopClassification.toolName(parsed.request.body)
+                        if (!registry.route(client, name)) return
+                        val job = Runnable { respond(client, parsed.request, registry) }
+                        if (name == McpHandler.TOOL_STOP_RUN) {
                             try {
                                 stopExecutor.execute(job)
                                 handedOff = true
                             } catch (_: RejectedExecutionException) {
-                                // Stop lane full: handle inline.
-                                handedOff = true
-                                job.run()
+                                // Only overflow runs inline. Never start a stop action on shutdown.
+                                if (!stopExecutor.isShutdown) {
+                                    handedOff = true
+                                    job.run()
+                                }
                             }
                         } else {
                             try {
@@ -153,15 +174,19 @@ class McpHttpServer(
                 }
             }
         } finally {
-            if (!handedOff) closeQuietly(client)
+            if (!handedOff) registry.release(client)
         }
     }
 
-    private fun respond(client: Socket, request: McpHttpRequest) {
-        client.use {
-            withRequestErrors(it) {
-                write(it, handler.handle(request.copy(loopbackPeer = it.inetAddress.isLoopbackAddress)))
+    private fun respond(client: Socket, request: McpHttpRequest, registry: McpSocketRegistry) {
+        try {
+            withRequestErrors(client) {
+                // Expiry only closes the transport. Let session work and deferred results continue.
+                val response = handler.handle(request.copy(loopbackPeer = client.inetAddress.isLoopbackAddress))
+                if (!client.isClosed) write(client, response)
             }
+        } finally {
+            registry.release(client)
         }
     }
 
@@ -178,10 +203,6 @@ class McpHttpServer(
             }
         }
     }
-
-    // Lane routing only; a false positive merely runs that request on the reserved thread.
-    private fun isStopRequest(request: McpHttpRequest): Boolean =
-        McpStopClassification.isStopCall(request.body)
 
     private sealed interface Parsed {
         data class Ok(val request: McpHttpRequest) : Parsed
@@ -259,13 +280,6 @@ class McpHttpServer(
         out.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
         out.write(body)
         out.flush()
-    }
-
-    private fun closeQuietly(socket: Socket) {
-        try {
-            socket.close()
-        } catch (_: IOException) {
-        }
     }
 
     companion object {

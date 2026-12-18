@@ -85,6 +85,28 @@ class McpLogcatTest {
     }
 
     @Test
+    fun spoolBackoffCapsAndRestartsOnlyAfterConsecutiveHealthySamples() {
+        val schedule = DeathWitnessPlan.SpoolBackoff()
+        var now = 0L
+        fun sample(recorded: Boolean, stable: Boolean, delay: Long) {
+            assertEquals(true, schedule.due(now))
+            schedule.completed(now, recorded, stable)
+            now += delay
+            if (delay > 0) assertEquals(false, schedule.due(now - 1))
+            assertEquals(true, schedule.due(now))
+        }
+        sample(true, true, 0)
+        sample(false, true, 60_000)
+        sample(true, true, 60_000)
+        sample(true, false, 120_000)
+        sample(false, false, 240_000)
+        repeat(3) { sample(false, true, 300_000) }
+        sample(true, true, 300_000)
+        sample(true, true, 0)
+        sample(true, false, 60_000)
+    }
+
+    @Test
     fun spoolWithoutSurfaceIsUnavailable() = runBlocking {
         val status = sampleDeathLogcatSpool(
             preferred = null,

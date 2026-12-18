@@ -41,7 +41,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -160,6 +163,9 @@ internal class McpMaintenance(
     // Item 7: power / USB state for the death snapshot, kept current by deathPowerReceiver.
     @Volatile private var deathPower = DeathPowerState()
     @Volatile private var deathPowerReceiver: BroadcastReceiver? = null
+    // Serialized with all spool calls by recoveryCheck.
+    private val spoolBackoff = DeathWitnessPlan.SpoolBackoff()
+    private var spoolGeneration = channel.connectionGeneration
     @Volatile private var lastAdbHostSpoolAtMs = 0L
     @Volatile private var deathWitnessRegistered = false
     @Volatile private var lastAdbWifiSetting: String? = null
@@ -320,9 +326,12 @@ internal class McpMaintenance(
         active = this
         scope.launch {
             ShizukuReadiness.advanceGeneration(coordinatorJournal.generation)
-            ShizukuReadiness.observeBinder(::advanceCoordinatorGeneration)
+            checkStep("initialBinder") {
+                boundedBinderCall { ShizukuReadiness.observeBinder(::advanceCoordinatorGeneration) }
+                "checked"
+            }
             for (request in recoveryRequests) {
-                recoveryCheck.withLock { checkStep("recovery") { runRecoveryPass() } }
+                checkStep("recovery") { recoveryCheck.withLock { runRecoveryPass() } }
             }
         }
         shizuku.addBinderDeadListener(shizukuBinderDeadListener)
@@ -607,10 +616,34 @@ internal class McpMaintenance(
         }
     }
 
+    // A process launch or permission check can stall in Binder before the shell's own
+    // timeout starts. Bound the caller independently and never queue more work behind a
+    // stuck transaction. Only use for probes and idempotent witness/watchdog commands,
+    // never to detach a recovery write from recoveryCheck.
+    private val binderCall = Mutex()
+
+    private suspend fun <T> boundedBinderCall(
+        timeoutMs: Long = BINDER_PROBE_MS,
+        block: () -> T,
+    ): T? {
+        currentCoroutineContext().ensureActive()
+        if (!binderCall.tryLock()) return null
+        val task = scope.async { block() }
+        task.invokeOnCompletion { binderCall.unlock() }
+        return try {
+            withTimeoutOrNull(timeoutMs) { task.await() }
+        } finally {
+            task.cancel()
+        }
+    }
+
+    private suspend fun shellAuthorized(): Boolean =
+        boundedBinderCall { shizuku.isAvailable() && shizuku.hasPermission() } == true
+
     /** The surface the witness steps use: Shizuku shell preferred, adb channel fallback. */
     private suspend fun preferredShellSurface(): WatchdogSurface? {
         val (shizukuSurface, channelSurface) = try {
-            (shizuku.isAvailable() && shizuku.hasPermission()) to channel.isConnected()
+            shellAuthorized() to channel.isConnected()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -622,22 +655,43 @@ internal class McpMaintenance(
 
     private suspend fun execOnSurface(surface: WatchdogSurface, command: String, timeoutMs: Long): String? = try {
         when (surface) {
-            WatchdogSurface.SHIZUKU -> shizuku.executeShellCommandCapturing(
-                arrayOf("sh", "-c", command), timeoutMs,
-            ).takeIf { it.exitCode == 0 && !it.truncated }?.stdout
-            WatchdogSurface.CHANNEL -> channel.exec(command, timeoutMs)
-                .takeIf { it.exitCode == 0 && !it.truncated }?.stdout
+            WatchdogSurface.SHIZUKU -> boundedBinderCall(timeoutMs + BINDER_PROBE_MS) {
+                shizuku.executeShellCommandCapturing(arrayOf("sh", "-c", command), timeoutMs)
+                    .takeIf { it.exitCode == 0 && !it.truncated }?.stdout
+            }
+            // AdbShellChannel's command timeout begins AFTER acquiring its channel mutex.
+            WatchdogSurface.CHANNEL -> withTimeoutOrNull(timeoutMs) {
+                channel.exec(command, timeoutMs).takeIf { it.exitCode == 0 && !it.truncated }?.stdout
+            }
         }
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        Log.w(TAG, "Death witness surface exec failed: ${e.javaClass.simpleName}")
+        Log.w(TAG, "Maintenance surface exec failed: ${e.javaClass.simpleName}")
         null
     }
 
-    /** Sample available buffers on each maintenance tick, retaining the window across process recreation. */
     private suspend fun refreshDeathLogcatSpool(): String {
-        spoolAdbHostHistory()
+        if (!DeathWitnessPlan.SPOOL_ENABLED) return "disabled"
+        if (!spoolBackoff.due(SystemClock.elapsedRealtime())) return "backoff"
+        var recorded = false
+        try {
+            val hostOk = spoolAdbHostHistory()
+            val result = collectDeathLogcat()
+            recorded = hostOk && result == "recorded"
+            return result
+        } finally {
+            // Detect reconnects even between samples. Shizuku-only installs need no paired channel.
+            val generation = channel.connectionGeneration
+            val stable = generation == spoolGeneration &&
+                channel.connectionActivity == AdbShellChannel.ConnectionActivity.IDLE &&
+                (channel.isConnected() || !channel.paired)
+            spoolGeneration = generation
+            spoolBackoff.completed(SystemClock.elapsedRealtime(), recorded, stable)
+        }
+    }
+
+    private suspend fun collectDeathLogcat(): String {
         val command = DeathWitnessPlan.buildLogcatSpoolCommand(
             System.currentTimeMillis(), deathWitnessStore.spoolSampledAtMs(),
         )
@@ -657,23 +711,25 @@ internal class McpMaintenance(
     }
 
     /** Item 7: rolling, key-material-free adb host history (needs a shell; throttled to 60 s). */
-    private suspend fun spoolAdbHostHistory() {
+    private suspend fun spoolAdbHostHistory(): Boolean {
         val now = System.currentTimeMillis()
-        if (now - lastAdbHostSpoolAtMs < ADB_HOST_SPOOL_INTERVAL_MS) return
+        if (now - lastAdbHostSpoolAtMs < ADB_HOST_SPOOL_INTERVAL_MS) return true
         try {
             val command = DeathPowerWitness.buildAdbHostHistoryCommand(now)
-            val preferred = preferredShellSurface() ?: return
+            val preferred = preferredShellSurface() ?: return false
             var output = execOnSurface(preferred, command, ADB_HOST_SPOOL_TIMEOUT_MS)
             if (output == null && preferred == WatchdogSurface.SHIZUKU && channel.isConnected()) {
                 output = execOnSurface(WatchdogSurface.CHANNEL, command, ADB_HOST_SPOOL_TIMEOUT_MS)
             }
-            if (output == null) return
+            if (output == null) return false
             deathWitnessStore.appendAdbHostHistory(DeathPowerWitness.parseAdbHostHistory(output))
             lastAdbHostSpoolAtMs = now
+            return true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "Death witness adb host spool failed: ${e.javaClass.simpleName}")
+            return false
         }
     }
 
@@ -683,7 +739,7 @@ internal class McpMaintenance(
      * stage them where the VM can collect them.
      */
     private suspend fun harvestDeathSnapshots(preRecovery: Boolean = false): String {
-        if (preRecovery && !pingShizukuBinder()) {
+        if (preRecovery && boundedBinderCall { pingShizukuBinder() } == false) {
             val newest = deathWitnessStore.loadSnapshots().lastOrNull()
             if (newest == null ||
                 System.currentTimeMillis() - newest.detectedAtMs >= DeathWitnessPlan.RING_TAIL_WINDOW_MS
@@ -790,7 +846,7 @@ internal class McpMaintenance(
     private suspend fun ensureWatchdog(): String {
         val now = SystemClock.elapsedRealtime()
         val (shizukuSurface, channelSurface) = try {
-            (shizuku.isAvailable() && shizuku.hasPermission()) to channel.isConnected()
+            shellAuthorized() to channel.isConnected()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -835,21 +891,8 @@ internal class McpMaintenance(
     /** Probes watchdog residency over [surface]; any failure reads as [WatchdogResidency.Unknown]. */
     private suspend fun probeWatchdog(surface: WatchdogSurface): WatchdogResidency {
         val command = HealWatchdogPlan.probeCommand()
-        return try {
-            val output = when (surface) {
-                WatchdogSurface.SHIZUKU -> shizuku.executeShellCommandCapturing(
-                    arrayOf("sh", "-c", command), WATCHDOG_PROBE_TIMEOUT_MS,
-                ).takeIf { it.exitCode == 0 && !it.truncated }?.stdout
-                WatchdogSurface.CHANNEL -> channel.exec(command, WATCHDOG_PROBE_TIMEOUT_MS)
-                    .takeIf { it.exitCode == 0 && !it.truncated }?.stdout
-            }
-            output?.let { HealWatchdogPlan.parseProbe(it) } ?: WatchdogResidency.Unknown
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "Watchdog probe failed: ${e.javaClass.simpleName}")
-            WatchdogResidency.Unknown
-        }
+        return execOnSurface(surface, command, WATCHDOG_PROBE_TIMEOUT_MS)
+            ?.let { HealWatchdogPlan.parseProbe(it) } ?: WatchdogResidency.Unknown
     }
 
     /** Runs the idempotent watchdog launch over [surface] and records the outcome. */
@@ -857,20 +900,7 @@ internal class McpMaintenance(
         lastWatchdogAttemptMs = now
         val script = HealWatchdogPlan.script(healAuthority)
         val command = HealWatchdogPlan.launchCommand(script)
-        val output = try {
-            when (surface) {
-                WatchdogSurface.SHIZUKU -> shizuku.executeShellCommandCapturing(
-                    arrayOf("sh", "-c", command), WATCHDOG_LAUNCH_TIMEOUT_MS,
-                ).takeIf { it.exitCode == 0 && !it.truncated }?.stdout
-                WatchdogSurface.CHANNEL -> channel.exec(command, WATCHDOG_LAUNCH_TIMEOUT_MS)
-                    .takeIf { it.exitCode == 0 && !it.truncated }?.stdout
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "Watchdog launch failed: ${e.javaClass.simpleName}")
-            null
-        }
+        val output = execOnSurface(surface, command, WATCHDOG_LAUNCH_TIMEOUT_MS)
         val watchdog = output?.let { HealWatchdogPlan.parseLaunch(it) }
         if (watchdog == null) {
             Log.w(TAG, "heal_watchdog_launch_unclear surface=$surface")
@@ -894,34 +924,10 @@ internal class McpMaintenance(
      * overwrite a stored identity.
      */
     private suspend fun witnessIdentities(): String {
-        val (shizukuSurface, channelSurface) = try {
-            (shizuku.isAvailable() && shizuku.hasPermission()) to channel.isConnected()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "Witness surface evaluation failed: ${e.javaClass.simpleName}")
-            false to false
-        }
-        val surface = HealWatchdogPlan.preferredSurface(shizukuSurface, channelSurface)
-        val observation = if (surface == null) {
-            WitnessObservation.UNOBSERVED
-        } else {
-            val output = try {
-                when (surface) {
-                    WatchdogSurface.SHIZUKU -> shizuku.executeShellCommandCapturing(
-                        arrayOf("sh", "-c", IdentityWitnessPlan.PROBE_COMMAND), WITNESS_PROBE_TIMEOUT_MS,
-                    ).takeIf { it.exitCode == 0 && !it.truncated }?.stdout
-                    WatchdogSurface.CHANNEL -> channel.exec(IdentityWitnessPlan.PROBE_COMMAND, WITNESS_PROBE_TIMEOUT_MS)
-                        .takeIf { it.exitCode == 0 && !it.truncated }?.stdout
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "Witness probe failed: ${e.javaClass.simpleName}")
-                null
-            }
-            output?.let { IdentityWitnessPlan.parseProbe(it) } ?: WitnessObservation.UNOBSERVED
-        }
+        val observation = preferredShellSurface()?.let { surface ->
+            execOnSurface(surface, IdentityWitnessPlan.PROBE_COMMAND, WITNESS_PROBE_TIMEOUT_MS)
+                ?.let { IdentityWitnessPlan.parseProbe(it) }
+        } ?: WitnessObservation.UNOBSERVED
         val now = System.currentTimeMillis()
         val stored = witnessStore.load()
         val (merged, transitions) = IdentityWitnessPlan.merge(stored, observation, now)
@@ -1195,9 +1201,22 @@ internal class McpMaintenance(
     }
 
     private suspend fun checkStep(name: String, block: suspend () -> String): String = try {
-        block()
+        // Budget the entire step, including scan joins, reconnects and channel lock waits.
+        // Leave room for trust repair (90 s) and the detached atomic sequence (120 s).
+        val timeoutMs = when (name) {
+            "recovery" -> 15 * 60_000L
+            "shizuku", "deathHarvestAfter" -> 5 * 60_000L
+            "adb" -> 180_000L
+            else -> 60_000L
+        }
+        withTimeoutOrNull(timeoutMs) { block() } ?: "timeout".also {
+            Log.w(TAG, "Recovery step timed out: $name")
+        }
     } catch (e: CancellationException) {
-        throw e
+        // A nested operation's cancellation must not permanently kill the sole consumer.
+        currentCoroutineContext().ensureActive()
+        Log.w(TAG, "Recovery step cancelled: $name")
+        "cancelled"
     } catch (e: Exception) {
         Log.w(TAG, "Recovery check failed: $name", e)
         "error:${e.javaClass.simpleName}"
@@ -1254,7 +1273,7 @@ internal class McpMaintenance(
                     paired = channel.paired,
                     connected = channel.isConnected(),
                     userUnlocked = app.getSystemService(UserManager::class.java)?.isUserUnlocked == true,
-                    shizukuReady = pingShizukuBinder() && shizuku.hasPermission(),
+                    shizukuReady = shellAuthorized(),
                     safeToHeal = activeRuns() == 0 && !vdBusy() &&
                         !SelfRestartLatch.isEngaged(now) && McpSettingsStore(app).isEnabled() && !automaticHealingStopped,
                     stopped = automaticHealingStopped,
@@ -1956,9 +1975,11 @@ internal class McpMaintenance(
             try {
                 val editor = healPrefs.edit()
                 SelfRestartDiagnostics.writeDecision(editor, decision, now)
-                synchronized(healPrefs) { editor.commit() }
-            } catch (_: Exception) {
-                // Still record the journal and honor the policy decision.
+                if (!synchronized(healPrefs) { editor.commit() }) {
+                    Log.w(TAG, "Failed to persist restart decision: ${decision.name}")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to stamp restart decision: ${e.javaClass.simpleName}")
             }
             appendSelfRestartDecision(decision, now, incident.attempts, recent.size,
                 deathClass, death, deathLinked, epoch, epochCount, coRecent)
@@ -2228,7 +2249,8 @@ internal class McpMaintenance(
         if (direct) {
             return Settings.Secure.getString(app.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
         }
-        val result = channel.exec(READ_SERVICES, SETTINGS_TIMEOUT_MS)
+        val result = withTimeoutOrNull(SETTINGS_TIMEOUT_MS) { channel.exec(READ_SERVICES, SETTINGS_TIMEOUT_MS) }
+            ?: throw IOException("Timed out reading enabled services")
         if (result.exitCode != 0 || result.truncated || !result.stdout.endsWith('\n')) {
             throw IOException("Cannot read enabled services")
         }
@@ -2275,7 +2297,7 @@ internal class McpMaintenance(
         val command = "current=\$($READ_SERVICES && printf .) || exit 1; " +
             "[ \"\$current\" = ${shellQuote(checkNotNull(expected) + "\n.")} ] || exit 2; " +
             "settings put secure enabled_accessibility_services ${shellQuote(value)}"
-        return channel.exec(command, SETTINGS_TIMEOUT_MS).exitCode == 0
+        return withTimeoutOrNull(SETTINGS_TIMEOUT_MS) { channel.exec(command, SETTINGS_TIMEOUT_MS).exitCode == 0 } == true
     }
 
     private fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
@@ -2294,9 +2316,14 @@ internal class McpMaintenance(
         }
         try {
             if (!channel.rediscover()) Log.w(TAG, "ADB rediscovery found no usable port or promotion failed")
-            if (!automaticHealingStopped && channel.paired && !channel.isConnected() && !pingShizukuBinder()) {
+            if (!automaticHealingStopped && channel.paired && !channel.isConnected() &&
+                boundedBinderCall { pingShizukuBinder() } == false
+            ) {
                 channel.diagnoseStrandedTrustLoss()?.let {
                     val decision = SelfRestartDecision.SKIP_ADB_TRUST_LOSS_STRANDED
+                    val editor = healPrefs.edit()
+                    SelfRestartDiagnostics.writeDecision(editor, decision, System.currentTimeMillis())
+                    synchronized(healPrefs) { editor.apply() }
                     recordHeal(decision.code, it.evidence)
                     runCatching {
                         healEvents.append(JSONObject()
@@ -2333,6 +2360,7 @@ internal class McpMaintenance(
         private val recoveryCheck = Mutex()
         private const val TAG = "ClosePawMcpAudit"
         private const val READ_SERVICES = "settings get secure enabled_accessibility_services"
+        private const val BINDER_PROBE_MS = 3_000L
         private const val SETTINGS_TIMEOUT_MS = 5_000L
         private const val RECOVERY_INTERVAL_MS = 5 * 60_000L
         private const val CONFIRM_DOWN_MS = 2_000L

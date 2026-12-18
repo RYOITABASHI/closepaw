@@ -9,13 +9,28 @@ import ai.closepaw.mcp.McpRunRegistry
 import ai.closepaw.mcp.McpSettingsStore
 import ai.closepaw.onboarding.OnboardingStore
 import ai.closepaw.update.SelfUpdate
+import ai.closepaw.util.EventJournal
 import android.content.Context
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
+import java.io.File
 import java.io.IOException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import org.json.JSONObject
 
 internal object McpRunStatus {
     fun of(kind: ShellyRunState.Finished.Kind): McpRunRegistry.Status = when (kind) {
@@ -132,6 +147,8 @@ internal object McpServerController {
     @Volatile private var token: String? = null
     private var server: McpHttpServer? = null
     private var handler: McpHandler? = null
+    private var monitorJob: Job? = null
+    @Volatile private var socketStatus = JsonObject(emptyMap())
     private var maintenance: McpMaintenance? = null
 
     @Synchronized
@@ -205,12 +222,15 @@ internal object McpServerController {
             sessionResults = brains,
             sessionStartRefusal = brains::reportRefusedStart,
             recoveryStatus = worker::status,
+            socketStatus = { socketStatus },
         )
         val s = McpHttpServer(h, onError = { Log.w(TAG, it) })
         try {
             s.start()
             server = s
             handler = h
+            monitorJob?.cancel()
+            monitorJob = monitor(s, worker, EventJournal(File(app.filesDir, "mcp-sockets.jsonl")))
             _state.value = State.Running(s.boundPort)
             Log.i(TAG, "MCP server listening on 0.0.0.0:${s.boundPort}")
         } catch (e: IOException) {
@@ -249,7 +269,55 @@ internal object McpServerController {
         return fresh
     }
 
+    // Independent of the maintenance pass and HTTP executors. Only recycle the
+    // transport, keeping the session handler and ongoing runs alive.
+    private fun monitor(listener: McpHttpServer, worker: McpMaintenance, journal: EventJournal): Job =
+        CoroutineScope(Dispatchers.IO).launch {
+            val plan = McpSocketMonitor()
+            while (isActive) {
+                // Android may restrict procfs. Unknown is distinct from zero.
+                val waiting = runCatching {
+                    File("/proc/net/tcp").useLines { McpSocketMonitor.count(it) }
+                }.getOrNull()
+                synchronized(this@McpServerController) {
+                    if (server !== listener) return@launch
+                    val flight = listener.inFlightCount
+                    val action = plan.sample(SystemClock.elapsedRealtime(), waiting, flight)
+                    val at = System.currentTimeMillis()
+                    val restart = action == McpSocketMonitor.Action.RESTART ||
+                        action == McpSocketMonitor.Action.ESCALATE
+                    if (restart) listener.stop()
+                    // Retry a failed bind on subsequent ticks until disabled or replaced.
+                    if (!listener.isRunning) {
+                        try {
+                            listener.start()
+                            _state.value = State.Running(listener.boundPort)
+                        } catch (e: IOException) {
+                            _state.value = State.Failed(e.javaClass.simpleName)
+                        }
+                    }
+                    val escalation = if (action == McpSocketMonitor.Action.ESCALATE) {
+                        // The coordinator retains STOP-ALL, active-run and budget gates.
+                        runCatching { worker.requestExternalSelfRestart() }.getOrDefault("failed")
+                    } else null
+                    socketStatus = buildJsonObject {
+                        put("atMs", at)
+                        put("closeWait", waiting?.let { JsonPrimitive(it) } ?: JsonNull)
+                        put("inFlight", flight)
+                        put("decision", action.name)
+                        put("listening", listener.isRunning)
+                        escalation?.let { put("escalation", it) }
+                    }
+                    journal.append(JSONObject(socketStatus.toString()))
+                }
+                delay(McpSocketMonitor.PERIOD_MS)
+            }
+        }
+
     private fun stopLocked() {
+        monitorJob?.cancel()
+        monitorJob = null
+        socketStatus = JsonObject(emptyMap())
         maintenance?.stop()
         maintenance = null
         server?.stop()
