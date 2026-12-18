@@ -342,6 +342,15 @@ class McpHandler(
                 put("degradedSinceMs", VdInputChannelState.degradedSinceMs?.let { JsonPrimitive(it) } ?: JsonNull)
                 put("secondChannelEnabled", SecondChannelPolicy.ENABLED)
             }
+            putJsonObject("vdTasks") {
+                put("registered", ai.closepaw.platform.virtualdisplay.VirtualDisplayPlatform.registeredTaskCount())
+                val last = ai.closepaw.platform.virtualdisplay.VdTaskCleanup.last
+                putJsonObject("lastCleanup") {
+                    put("removed", last.removed)
+                    put("failed", last.failed)
+                    put("refused", last.refused)
+                }
+            }
             val adb = adbStatus()
             putJsonObject("adbChannel") {
                 put("paired", adb.paired)

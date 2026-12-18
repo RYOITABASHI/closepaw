@@ -312,6 +312,18 @@ class AgentService : AccessibilityService() {
         return super.onUnbind(intent)
     }
 
+    private var trimTasksJob: Job? = null
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level != android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+                trimTasksJob?.isActive == true) return
+        trimTasksJob = serviceScope.launch(Dispatchers.IO) {
+            ai.closepaw.platform.virtualdisplay.VirtualDisplayPlatform.trimRunningTasks()
+        }
+    }
+
     override fun onDestroy() {
         clearAccessibilityBinding()
 

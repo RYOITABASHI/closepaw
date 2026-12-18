@@ -25,6 +25,7 @@ internal class VirtualDisplayAppController(
         /** Shelly background runs only: keeps display 0's tasks where the user left them. */
         private val mainDisplayTasks: MainDisplayTaskRestorer? = null,
         private val strictIsolation: Boolean = false,
+        private val tracker: VdTaskTracker? = null,
         private val isDispatchCancelled: (() -> Boolean)? = null,
 ) {
         companion object {
@@ -88,6 +89,18 @@ internal class VirtualDisplayAppController(
         suspend fun openUrlInChrome(url: String): ActionResult =
                 startChrome(arrayOf("-a", "android.intent.action.VIEW", "-d", url))
 
+        private suspend fun reuse(packageName: String, displayId: Int): ActionResult? {
+                val task = tracker?.newest(displayId, packageName) ?: return null
+                if (task.taskId in mainDisplayTasks?.protectedTaskIds().orEmpty()) return null
+                if (isDispatchCancelled?.invoke() == true) return ActionResult.Cancelled("Cancelled before reuse")
+                if (!moveTaskToFront(task.taskId)) return ActionResult.Failure("Could not restore VD task")
+                return verifyLaunchSurfaced(packageName, displayId)
+                        ?: ActionResult.Success("Reused task on display $displayId")
+        }
+
+        private fun launchRecord(ids: Set<Int>?, pkg: String, displayId: Int, origin: VdTaskTracker.Origin) =
+                ids?.let { VdTaskTracker.Launch(it, pkg, displayId, SystemClock.elapsedRealtime(), origin) }
+
         private suspend fun startChrome(intentArgs: Array<String>): ActionResult {
                 val displayId = displayIdProvider()
                 return withContext(Dispatchers.IO) {
@@ -97,10 +110,20 @@ internal class VirtualDisplayAppController(
                                 arrayOf("am", "start") +
                                         intentArgs +
                                         arrayOf("-n", component, "--display", "$displayId")
+                        val pkg = ChromeFlagDeepLink.CHROME_PACKAGE
+                        var before = tracker?.snapshot(displayId)
+                        // A VIEW intent carries a URL that foregrounding alone cannot deliver.
+                        if (before != null) {
+                                reuse(pkg, displayId)?.let {
+                                        if (intentArgs.isEmpty() || it !is ActionResult.Success) return@withContext it
+                                        before = tracker?.snapshot(displayId)
+                                }
+                        }
+                        val launch = launchRecord(before, pkg, displayId, VdTaskTracker.Origin.CHROME)
                         val code = shizuku.executeQuietShellCommand(command)
                         if (code != 0) return@withContext ActionResult.Failure("am start failed with code $code")
 
-                        verifyLaunchSurfaced(ChromeFlagDeepLink.CHROME_PACKAGE, displayId)
+                        verifyLaunchSurfaced(pkg, displayId, launch)
                                 ?: ActionResult.Success("Opened Chrome on display $displayId")
                 }
         }
@@ -257,6 +280,9 @@ internal class VirtualDisplayAppController(
                                         return true
                                 }
 
+                                var before = tracker?.snapshot(displayId)
+                                if (before != null) reuse(packageName, displayId)?.let { return@withContext it }
+                                var launch: VdTaskTracker.Launch? = null
                                 var dispatchedMessage: String? = null
                                 if (component != null && shizukuAvailable) {
                                         Log.d(TAG, "Launching $component on display $displayId via shell")
@@ -275,6 +301,7 @@ internal class VirtualDisplayAppController(
                                         if (isDispatchCancelled?.invoke() == true) {
                                                 return@withContext ActionResult.Cancelled("Cancelled before launch")
                                         }
+                                        launch = launchRecord(before, packageName, displayId, VdTaskTracker.Origin.SHELL)
                                         shellLaunchAttempted = true
                                         val code = shizuku.executeShellCommand(cmd)
                                         if (code == 0) {
@@ -288,11 +315,17 @@ internal class VirtualDisplayAppController(
                                 }
 
                                 if (dispatchedMessage == null) {
-                                        launchIntent.addFlags(
-                                                Intent.FLAG_ACTIVITY_NEW_TASK or
-                                                        Intent.FLAG_ACTIVITY_MULTIPLE_TASK
-                                        )
-                                        requiresSeparateTask()
+                                        if (shellLaunchAttempted) {
+                                                before = tracker?.snapshot(displayId)
+                                        }
+                                        val mustDuplicate = requiresSeparateTask()
+                                        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        if (newTask || mustDuplicate) {
+                                                launchIntent.addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+                                        } else {
+                                                launchIntent.removeFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+                                        }
+                                        launch = launchRecord(before, packageName, displayId, VdTaskTracker.Origin.INTENT)
                                         if (isDispatchCancelled?.invoke() == true) {
                                                 return@withContext ActionResult.Cancelled("Cancelled before launch")
                                         }
@@ -301,7 +334,7 @@ internal class VirtualDisplayAppController(
                                         dispatchedMessage = "Launched $packageName on display $displayId (intent)"
                                 }
 
-                                verifyLaunchSurfaced(checkNotNull(target.component).packageName, displayId)
+                                verifyLaunchSurfaced(checkNotNull(target.component).packageName, displayId, launch)
                                         ?.let { return@withContext it }
                                 ActionResult.Success(dispatchedMessage)
                         } catch (e: LaunchRefusedException) {
@@ -325,7 +358,12 @@ internal class VirtualDisplayAppController(
          * after it are discarded. Verification may return after the deadline by at most the
          * latency of one observation or move already in flight when the deadline passed.
          */
-        private suspend fun verifyLaunchSurfaced(packageName: String, displayId: Int): ActionResult? {
+        private suspend fun verifyLaunchSurfaced(
+                packageName: String,
+                displayId: Int,
+                launch: VdTaskTracker.Launch? = null,
+        ): ActionResult? {
+                var pending = launch
                 val deadlineMs = LaunchSurfacing.deadlineMs(SystemClock.elapsedRealtime())
                 val cancelledMessage = "Cancelled while verifying launch of $packageName"
                 var sawTargetTask = false
@@ -339,7 +377,13 @@ internal class VirtualDisplayAppController(
                         val tasks = shizuku.rootTasksOnDisplay(displayId)
                         val completedMs = SystemClock.elapsedRealtime()
                         if (!LaunchSurfacing.observationCounts(completedMs, deadlineMs)) break
+                        if (tasks == null) pending = null
                         if (tasks != null) {
+                                tracker?.observe(displayId, tasks)
+                                if (tasks.any { it.packageName == packageName && !it.pinned }) {
+                                        pending?.let { tracker?.register(it, tasks) }
+                                        pending = null
+                                }
                                 sawReadableObservation = true
                                 when (val assessment = LaunchSurfacing.assess(tasks, packageName)) {
                                         LaunchSurfacingAssessment.Surfaced -> return null

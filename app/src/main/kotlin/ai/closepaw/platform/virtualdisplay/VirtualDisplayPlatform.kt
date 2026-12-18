@@ -42,6 +42,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 
@@ -144,6 +146,29 @@ class VirtualDisplayPlatform(
 
         private val registryLock = Any()
         private val instances = WeakHashMap<VirtualDisplayPlatform, Unit>()
+
+        private fun platforms() = synchronized(registryLock) { instances.keys.toList() }
+
+        internal fun registeredTaskCount() = platforms().sumOf { it.taskTracker.count }
+
+        internal suspend fun trimRunningTasks() {
+            for (platform in platforms()) {
+                if (platform.taskTracker.count == 0 || platform.keepTasksOnStop) continue
+                try {
+                    platform.arbiter.withRunningLease { running ->
+                        platform.withTaskLock {
+                            if (!platform.keepTasksOnStop) platform.taskCleanup.close(running.displayId)
+                        }
+                    }
+                } catch (_: PlatformNotRunningException) {
+                    // Exclusive teardown owns cleanup now.
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "VD memory cleanup failed", e)
+                }
+            }
+        }
 
         fun anySessionActive(): Boolean = synchronized(registryLock) {
             instances.keys.any { it.isSessionActive }
@@ -296,6 +321,14 @@ class VirtualDisplayPlatform(
                     sessionConfig = sessionConfig,
                     traceRecorder = traceRecorder
             )
+    // Also serialize platforms without a restorer. aroundLaunch takes the inner lock itself.
+    private val taskMutex = Mutex()
+    private val taskTracker = VdTaskTracker(
+            sessionConfig.traceRunId ?: java.util.UUID.randomUUID().toString(),
+            displays = { platforms().mapNotNull { it.currentDisplayId() }.toSet() },
+            read = shizuku::rootTasksOnDisplay,
+    )
+
     /** Shelly background runs only (see [MainDisplayTaskGuard]); null keeps the old behavior. */
     private val mainDisplayTasks: MainDisplayTaskRestorer? =
             if (sessionConfig.preserveMainDisplayTasks) {
@@ -306,8 +339,14 @@ class VirtualDisplayPlatform(
                         context = service,
                         strictIsolation = externalDriver,
                         shadowScope = deferralScope,
+                        onRoots = taskTracker::observe,
                 )
             } else null
+
+    private suspend fun <T> withTaskLock(block: suspend () -> T): T = taskMutex.withLock {
+        val restorer = mainDisplayTasks
+        if (restorer == null) block() else restorer.withTaskMovesLocked(block)
+    }
 
     private val appController =
             VirtualDisplayAppController(
@@ -315,9 +354,16 @@ class VirtualDisplayPlatform(
                     shizuku = shizuku,
                     displayIdProvider = displayIdProvider,
                     mainDisplayTasks = mainDisplayTasks,
+                    tracker = taskTracker,
                     strictIsolation = externalDriver,
                     isDispatchCancelled = isDispatchCancelled,
             )
+    private val taskCleanup = VdTaskCleanup(
+            taskTracker,
+            protectedIds = { taskIdsProtectedFromRemoval(it, requireConfirmedHome = true) },
+            // Teardown already owns exclusive access and cannot acquire a running lease.
+            remove = appController::removeTask,
+    )
     private val surfaceController =
             VirtualDisplaySurfaceController(
                     setSurface = ::setDisplaySurface,
@@ -682,6 +728,7 @@ class VirtualDisplayPlatform(
     }
 
     private fun releaseDisplay(displayId: Int) {
+        taskTracker.clear()
         synchronized(imePolicyLock) {
             helperDeathWatch?.cancel()
             helperDeathWatch = null
@@ -843,6 +890,13 @@ class VirtualDisplayPlatform(
 
     private suspend fun removeRootTasksBeforeRelease(displayId: Int) {
         if (keepTasksOnStop) return
+        try {
+            withContext(NonCancellable + Dispatchers.IO) {
+                withTaskLock { taskCleanup.close(displayId) }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Owned task cleanup failed; continuing display cleanup", e)
+        }
         try {
             val protectedTaskIds = mainDisplayTasks?.protectedTaskIds().orEmpty()
             withContext(NonCancellable + Dispatchers.IO) {
@@ -1456,7 +1510,7 @@ class VirtualDisplayPlatform(
     ): ActionResult {
         return try {
             arbiter.withRunningLease {
-                appController.launchApp(packageName, refuseIfOnMainDisplay, alreadyInForeground)
+                taskMutex.withLock { appController.launchApp(packageName, refuseIfOnMainDisplay, alreadyInForeground) }
             }
         } catch (e: PlatformNotRunningException) {
             ActionResult.Failure("Virtual display not running (${e.message})")
@@ -1466,7 +1520,7 @@ class VirtualDisplayPlatform(
     /** Brings Chrome onto this virtual display without opening a tab. */
     suspend fun showChrome(): ActionResult {
         return try {
-            arbiter.withRunningLease { appController.showChrome() }
+            arbiter.withRunningLease { withTaskLock { appController.showChrome() } }
         } catch (e: PlatformNotRunningException) {
             ActionResult.Failure("Virtual display not running (${e.message})")
         }
@@ -1484,7 +1538,11 @@ class VirtualDisplayPlatform(
     /** Removes one task by id. Callers pass only a task they created on this display. */
     internal suspend fun removeTask(taskId: Int): Boolean {
         return try {
-            arbiter.withRunningLease { appController.removeTask(taskId) }
+            arbiter.withRunningLease { running ->
+                withContext(Dispatchers.IO) {
+                    withTaskLock { taskCleanup.close(running.displayId, listOf(taskId)).removed == 1 }
+                }
+            }
         } catch (e: PlatformNotRunningException) {
             false
         }
@@ -1562,7 +1620,7 @@ class VirtualDisplayPlatform(
     /** Moves a root task onto this virtual display. False when it is not running. */
     internal suspend fun moveTaskHere(taskId: Int): Boolean {
         return try {
-            arbiter.withRunningLease { appController.moveTaskHere(taskId) }
+            arbiter.withRunningLease { withTaskLock { appController.moveTaskHere(taskId) } }
         } catch (e: PlatformNotRunningException) {
             false
         }
@@ -1570,7 +1628,11 @@ class VirtualDisplayPlatform(
 
     /** Moves a root task to the main display. Works while this display is still up. */
     internal suspend fun moveTaskToMainDisplay(taskId: Int): Boolean =
-            appController.moveTaskToMainDisplay(taskId)
+            withTaskLock {
+                appController.moveTaskToMainDisplay(taskId).also { moved ->
+                    if (moved) taskTracker.forget(taskId)
+                }
+            }
 
     /** Puts a task in front on its display. */
     internal suspend fun moveTaskToFront(taskId: Int): Boolean =
@@ -1579,7 +1641,7 @@ class VirtualDisplayPlatform(
     /** Opens a URL in Chrome on this virtual display. */
     suspend fun openUrlInChrome(url: String): ActionResult {
         return try {
-            arbiter.withRunningLease { appController.openUrlInChrome(url) }
+            arbiter.withRunningLease { withTaskLock { appController.openUrlInChrome(url) } }
         } catch (e: PlatformNotRunningException) {
             ActionResult.Failure("Virtual display not running (${e.message})")
         }

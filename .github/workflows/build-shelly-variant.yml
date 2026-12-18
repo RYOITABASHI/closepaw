@@ -64,6 +64,7 @@ jobs:
           --tests 'ai.closepaw.mcp.BrainTranscriptTest'
           --tests 'ai.closepaw.mcp.McpSessionToolsTest'
           --tests 'ai.closepaw.platform.virtualdisplay.VirtualDisplayPlatformStopTest'
+          --tests 'ai.closepaw.platform.virtualdisplay.VdTaskTrackerTest'
           --tests 'ai.closepaw.mcp.McpStopAllOpTest'
           --tests 'ai.closepaw.session.SessionServicesCleanupTest'
           --tests 'ai.closepaw.rpc.RpcCoreTest'

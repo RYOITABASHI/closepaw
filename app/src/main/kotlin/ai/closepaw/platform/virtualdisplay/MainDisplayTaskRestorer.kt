@@ -51,6 +51,7 @@ internal class MainDisplayTaskRestorer(
         private val context: Context? = null,
         private val strictIsolation: Boolean = false,
         private val shadowScope: CoroutineScope? = null,
+        private val onRoots: (Int, List<DisplayTask>) -> Unit = { _, _ -> },
 ) {
     companion object {
         private const val TAG = "MainDisplayTasks"
@@ -69,6 +70,7 @@ internal class MainDisplayTaskRestorer(
 
     private fun readRootTasks(displayId: Int): List<DisplayTask>? {
         val tasks = shizuku.rootTasksOnDisplay(displayId) ?: return null
+        onRoots(displayId, tasks)
         val source = shizuku.lastRootTaskReadSource() ?: ServedSource.INCUMBENT
         return ShadowDiff.observe(
                 SourcedDisplayTasks(tasks, source),
