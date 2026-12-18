@@ -82,6 +82,7 @@ class McpHandler(
     private val sessionOps: ((String, JsonObject) -> JsonObject)? = null,
     private val sessionResults: McpExternalResults? = null,
     private val sessionStartRefusal: ((JsonObject, String?) -> Unit)? = null,
+    private val socketStatus: () -> JsonObject = { buildJsonObject {} },
     private val recoveryStatus: () -> JsonObject = { buildJsonObject {} },
 ) {
     data class AdbStatus(
@@ -330,6 +331,7 @@ class McpHandler(
             put("version", s.version)
             put("serverOn", true)
             put("recovery", recoveryStatus())
+            put("socketMonitor", socketStatus())
             put("virtualDisplayReady", s.virtualDisplayReady)
             put("accessibilityReady", s.accessibilityReady)
             put("accessibilitySettingOn", s.accessibilitySettingOn)
@@ -496,7 +498,7 @@ class McpHandler(
         const val TOOL_WAIT = "wait"
         const val TOOL_FINISH_RUN = "finish_run"
 
-        private val SESSION_OP_NAMES = setOf(
+        internal val SESSION_OP_NAMES = setOf(
             TOOL_START_SESSION, TOOL_OBSERVE, TOOL_TAP, TOOL_TAP_AT, TOOL_SWIPE, TOOL_TYPE_TEXT,
             TOOL_SYSTEM_BUTTON, TOOL_OPEN_APP, TOOL_CLOSE_APP, TOOL_WAIT, TOOL_FINISH_RUN,
         )

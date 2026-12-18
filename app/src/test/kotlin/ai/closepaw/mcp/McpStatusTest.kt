@@ -22,6 +22,7 @@ class McpStatusTest {
         assertEquals(JsonPrimitive(false), status["accessibilityReady"])
         assertEquals(JsonPrimitive(false), status["accessibilityBound"])
         assertEquals(JsonPrimitive(true), status["accessibilitySettingOn"])
+        assertEquals(JsonPrimitive(3), status.getValue("socketMonitor").jsonObject["inFlight"])
         val recovery = status.getValue("recovery").jsonObject
         assertEquals(JsonPrimitive("unavailable"), recovery["adb"])
         val adb = status.getValue("adbChannel").jsonObject
@@ -54,6 +55,7 @@ class McpStatusTest {
             audit = {},
             serverVersion = "test",
             adbStatus = { adb },
+            socketStatus = { JsonObject(mapOf("inFlight" to JsonPrimitive(3))) },
             recoveryStatus = { JsonObject(mapOf(
                 "adb" to JsonPrimitive("unavailable"),
             )) },

@@ -149,6 +149,33 @@ internal object DeathWitnessPlan {
     const val EVENTS_KEEP_BYTES = 64 * 1024
     const val SNAPSHOTS_KEPT = 3
 
+    // Build-time W-3 A/B switch. Snapshot capture and post-death harvest stay independent.
+    const val SPOOL_ENABLED = true
+    // Healthy samples follow existing ticks. Start by skipping one 30 s tick, then
+    // double up to the five-minute recovery window. Require sustained recovery.
+    const val SPOOL_INITIAL_BACKOFF_MS = 60_000L
+    const val SPOOL_MAX_BACKOFF_MS = 300_000L
+    const val SPOOL_RECOVERY_SUCCESSES = 2
+
+    class SpoolBackoff {
+        private var intervalMs = 0L
+        private var successes = 0
+        private var nextAtMs = 0L
+
+        fun due(elapsedMs: Long) = elapsedMs >= nextAtMs
+
+        fun completed(elapsedMs: Long, recorded: Boolean, channelStable: Boolean) {
+            if (!recorded || !channelStable) {
+                successes = 0
+                intervalMs = (intervalMs * 2).coerceIn(SPOOL_INITIAL_BACKOFF_MS, SPOOL_MAX_BACKOFF_MS)
+            } else if (intervalMs != 0L && ++successes >= SPOOL_RECOVERY_SUCCESSES) {
+                intervalMs = 0L
+                successes = 0
+            }
+            nextAtMs = elapsedMs + intervalMs
+        }
+    }
+
     /** Rolling spool on disk (item 7: unfiltered, priority-capped; was 400 lines / 24 KiB filtered). */
     const val SPOOL_MAX_LINES = 2_500
     const val SPOOL_MAX_BYTES = 160 * 1024
