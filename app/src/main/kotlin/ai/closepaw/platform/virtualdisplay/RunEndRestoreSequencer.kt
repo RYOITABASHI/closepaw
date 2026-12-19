@@ -52,13 +52,20 @@ internal class RunEndRestoreSequencer(
      * it. When the gate times out, [restore] is NOT run; [onAbandoned] runs instead (it must not
      * move tasks: it only records the debt as owed).
      */
-    fun onTaskEnded(onAbandoned: () -> Unit = {}, restore: suspend () -> Unit) {
+    fun onTaskEnded(
+        onAbandoned: () -> Unit = {},
+        cleanup: (suspend () -> Unit)? = null,
+        restore: suspend () -> Unit,
+    ) {
         val recorded = synchronized(lock) {
             val gate = if (resultOwed && !reportedEarly) CompletableDeferred<Unit>() else null
             resultOwed = false
             reportedEarly = false
             resultGate = gate
             scope.launch(start = CoroutineStart.LAZY) {
+                // Only the display-0 return needs the report. The recorded job owns cleanup
+                // even on report timeout, so reuse cannot race the previous run's removals.
+                val cleaning = cleanup?.let { action -> launch { action() } }
                 if (gate != null && withTimeoutOrNull(resultReportTimeoutMs) { gate.await() } == null) {
                     // Cannot tell "never reports" from "reports late": never move before a report.
                     Log.w(TAG, "result not reported after $resultReportTimeoutMs ms; " +
@@ -66,6 +73,7 @@ internal class RunEndRestoreSequencer(
                     onAbandoned()
                     return@launch
                 }
+                cleaning?.join()
                 restore()
             }.also { job = it }
         }

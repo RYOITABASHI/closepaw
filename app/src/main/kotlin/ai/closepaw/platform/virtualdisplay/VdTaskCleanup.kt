@@ -17,7 +17,15 @@ internal class VdTaskCleanup(
             private set
     }
 
+    suspend fun closeRun(displayId: Int, keepTasks: Boolean): Result? {
+        if (keepTasks) return null
+        val ids = tracker.finishRun(displayId)
+        return if (ids.isEmpty()) null else close(displayId, ids)
+    }
+
     suspend fun close(displayId: Int, requested: List<Int> = tracker.ids(displayId)): Result {
+        // Empty teardown after run cleanup must not erase its status.
+        if (requested.isEmpty()) return Result()
         var refused = 0
         var failed = 0
         val pending = mutableSetOf<Int>()

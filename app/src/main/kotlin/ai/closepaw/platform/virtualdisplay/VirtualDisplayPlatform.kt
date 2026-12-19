@@ -420,10 +420,9 @@ class VirtualDisplayPlatform(
                 // session reports "Platform start failed" and runs nothing); the deferral degrades
                 // to a pending retry so it does not hold Hot Idle teardown (which restores / hands
                 // the tasks over), and the tasks stay owed, so the next start reconciles again.
+                // Even without a restorer, finish the previous run's removals before reuse.
+                runEnd.awaitRunEnd()
                 mainDisplayTasks?.let { restorer ->
-                    // The previous task's run-end restore (requested before the session went
-                    // Idle) decides / records its deferral first, then the reconcile sees it.
-                    runEnd.awaitRunEnd() // never releases it: a result report it waits for stays first
                     if (!canReuseDisplay(previous)) return@let
                     val outcome = restorer.reconcileBeforeRun(previous.displayId)
                     if (outcome == MainDisplayReconcileOutcome.FAILED) restorer.dropDeferral()
@@ -946,17 +945,35 @@ class VirtualDisplayPlatform(
      * display-0 return ([restoreMainDisplayTasks]) so a follow-up [start] and a replacing session
      * (AgentService) can order themselves after it. When the run owes a result report
      * ([expectRunResultReport]) it runs only after [onRunResultReported] (result callback first,
-     * as before). No-op for sessions that do not preserve display-0 tasks.
+     * as before). External sessions still return display-0 tasks at teardown only.
      */
     override fun onTaskEnded() {
-        val restorer = mainDisplayTasks ?: return
-        if (arbiter.state !is VdState.Running) return
+        val target = arbiter.state as? VdState.Running ?: return
+        val restorer = mainDisplayTasks.takeUnless { externalDriver }
         runEnd.onTaskEnded(
                 // The result report never arrived in time: no move now (it may still arrive). Every
                 // displaced task stays owed: the next start's reconcile (start) or teardown (stop)
                 // places it; Hot Idle is not held, so the idle-timeout teardown bounds the wait.
-                onAbandoned = { restorer.oweAbandonedRunEndReturn() },
+                onAbandoned = { restorer?.oweAbandonedRunEndReturn() },
+                cleanup = {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            arbiter.withRunningLease { running ->
+                                if (running === target) withTaskLock {
+                                    taskCleanup.closeRun(running.displayId, keepTasksOnStop)
+                                }
+                            }
+                        }
+                    } catch (_: PlatformNotRunningException) {
+                        // Exclusive teardown owns cleanup now.
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Run-end task cleanup failed", e)
+                    }
+                },
         ) {
+            if (restorer == null) return@onTaskEnded
             try {
                 restoreMainDisplayTasks()
             } catch (e: Exception) {

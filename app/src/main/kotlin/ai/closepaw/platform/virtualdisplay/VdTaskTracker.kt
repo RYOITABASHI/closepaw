@@ -24,8 +24,10 @@ internal class VdTaskTracker(
         val sessionId: String,
         val launchedAtElapsedMs: Long,
         val origin: Origin,
+        val run: Long = 0,
     )
 
+    private var currentRun = 0L
     private val owned = linkedMapOf<Int, Task>()
     @Volatile var count = 0
         private set
@@ -63,7 +65,7 @@ internal class VdTaskTracker(
             if (id <= 0 || id in launch.before || id in owned || root.pinned ||
                 root.packageName != launch.packageName) continue
             owned[id] = Task(id, launch.packageName, launch.displayId, sessionId,
-                launch.launchedAtElapsedMs, launch.origin)
+                launch.launchedAtElapsedMs, launch.origin, currentRun)
             if (owned.size > limit) owned.remove(owned.keys.first())
         }
         count = owned.size
@@ -72,6 +74,13 @@ internal class VdTaskTracker(
     @Synchronized
     fun newest(displayId: Int, pkg: String): Task? =
         owned.values.lastOrNull { it.displayId == displayId && it.packageName == pkg }
+
+    /** Failed/refused entries stay owned for trim and teardown, never for a later run. */
+    @Synchronized
+    fun finishRun(displayId: Int): List<Int> {
+        val ended = currentRun++
+        return owned.values.filter { it.displayId == displayId && it.run == ended }.map { it.taskId }
+    }
 
     /** Both bulk triggers close all, processing older duplicates before their keeper. */
     @Synchronized
