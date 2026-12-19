@@ -316,6 +316,8 @@ internal constructor(
 
     private suspend fun emit(event: AgentEvent) {
         try {
+            // Record before publishing completion, never from a replaying UI collector.
+            if (event is TaskCompleted && !externalDriver) services.platform.onTaskEnded()
             _events.emit(event)
             Log.d(TAG, "Emitted event: ${event::class.simpleName}")
         } catch (e: Exception) {

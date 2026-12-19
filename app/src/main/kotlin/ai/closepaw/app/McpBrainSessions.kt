@@ -1478,7 +1478,15 @@ internal class AgentServiceBrainSessions(
                 published = true
                 synchronized(resultsLock) { resultsLock.notifyAll() }
             },
-            settle = { if (published) settleTeardown(brain) },
+            settle = {
+                if (published) {
+                    try {
+                        brain.session.getServices().platform.onTaskEnded()
+                    } finally {
+                        settleTeardown(brain)
+                    }
+                }
+            },
             release = {
                 if (published) {
                     synchronized(ownershipLock) {

@@ -23,6 +23,49 @@ class VdTaskTrackerTest {
         tracker.register(VdTaskTracker.Launch(before, "app", 7, 100L, VdTaskTracker.Origin.SHELL), after)
     }
 
+    @Test fun runEndOnlyClosesThisRunsRegistrationsAndPreservesLastOnEmptyRelease() = runTest {
+        val writes = mutableListOf<Int>()
+        val cleanup = VdTaskCleanup(tracker, { setOf(4) }, { id ->
+            writes.add(id)
+            roots[7] = roots.getValue(7).filterNot { it.taskId == id }
+            true
+        }, {})
+        registerRoots(4)
+        assertThat(cleanup.closeRun(7, keepTasks = false)?.refused).isEqualTo(1)
+        registerRoots(5)
+        assertThat(cleanup.closeRun(7, keepTasks = false)).isEqualTo(VdTaskCleanup.Result(removed = 1))
+        assertThat(writes).containsExactly(5)
+        assertThat(tracker.ids(7)).containsExactly(4)
+        tracker.forget(4)
+        cleanup.close(7)
+        assertThat(VdTaskCleanup.last).isEqualTo(VdTaskCleanup.Result(removed = 1))
+    }
+
+    @Test fun runEndHonorsKeepTasksAndUnknownProtection() = runTest {
+        registerRoots(4)
+        val cleanup = VdTaskCleanup(tracker, { null }, { error("unexpected write") })
+        assertThat(cleanup.closeRun(7, keepTasks = true)).isNull()
+        assertThat(cleanup.closeRun(7, keepTasks = false)?.failed).isEqualTo(1)
+        assertThat(cleanup.closeRun(7, keepTasks = false)).isNull()
+        assertThat(tracker.ids(7)).containsExactly(4)
+    }
+
+    @Test fun cleanupRunsWhileReportIsPendingAndReuseWaitsForCompletion() = runTest {
+        val seq = RunEndRestoreSequencer(this)
+        val events = mutableListOf<String>()
+        seq.expectResultReport()
+        seq.onTaskEnded(cleanup = {
+            events.add("cleanup")
+            delay(250)
+        }) { events.add("restore") }
+        launch { seq.awaitRunEnd(); events.add("reuse") }
+        testScheduler.runCurrent()
+        assertThat(events).containsExactly("cleanup")
+        seq.resultReported()
+        testScheduler.advanceUntilIdle()
+        assertThat(events).containsExactly("cleanup", "restore", "reuse").inOrder()
+    }
+
     @Test fun onlyNewMatchingUnpinnedRootsAreOwned() {
         val before = checkNotNull(tracker.snapshot(7))
         assertThat(before).containsExactly(1, 2, 3)
