@@ -197,7 +197,10 @@ internal object DeathWitnessPlan {
     const val HARVEST_LOGCAT_MAX_LINES = 200
     const val HARVEST_LOGCAT_MAX_BYTES = 64 * 1024
     const val HARVEST_WIFI_MAX_LINES = 200
-    /** Logcat is harvested from 5 minutes before death; wifi recs from ±15 minutes. */
+    const val HARVEST_COOLDOWN_MS = 600_000L
+    const val HARVEST_INCIDENT_WINDOW_MS = 600_000L
+    const val HARVEST_LOGCAT_PASS_BEFORE_MS = 180_000L
+    /** Five-minute floor for the rolling logcat spool. */
     const val HARVEST_LOGCAT_BEFORE_MS = 5 * 60_000L
     const val HARVEST_WIFI_WINDOW_MS = 15 * 60_000L
 
@@ -760,15 +763,24 @@ internal object DeathWitnessPlan {
 
     // ---- Post-recovery harvest --------------------------------------------------
 
+    fun harvestDue(
+        nowMs: Long,
+        lastHarvestAtMs: Long?,
+        lastHarvestedDeathAtMs: Long?,
+        pendingDeathAtMs: Long,
+    ): Boolean = lastHarvestAtMs == null || lastHarvestedDeathAtMs == null ||
+        pendingDeathAtMs > lastHarvestedDeathAtMs + HARVEST_INCIDENT_WINDOW_MS ||
+        nowMs - lastHarvestAtMs >= HARVEST_COOLDOWN_MS
+
     /**
-     * One shell pass harvesting everything §3.3 asks for, in three marker sections.
+     * The threadtime pass covers the 3 minutes before death and continues through collection.
      * Logcat is cut by timestamp (threadtime) and filtered to adbd / AdbDebuggingManager
      * / Shizuku / wifi lines on-device; the identity section re-reads server and adbd
      * pid + startTicks + their cgroup v2 lines; the wifi section carries the day's
      * `rec[` lines, windowed by [parseHarvest].
      */
     fun buildHarvestCommand(deathAtMs: Long): String {
-        val logcatFrom = Instant.ofEpochMilli(deathAtMs - HARVEST_LOGCAT_BEFORE_MS)
+        val logcatFrom = Instant.ofEpochMilli(deathAtMs - HARVEST_LOGCAT_PASS_BEFORE_MS)
             .atZone(JST).format(LOGCAT_TIME_FORMAT)
         return "echo $SECTION_LOGCAT; " +
             "logcat -d -v threadtime -T \"$logcatFrom\" 2>/dev/null | " +
