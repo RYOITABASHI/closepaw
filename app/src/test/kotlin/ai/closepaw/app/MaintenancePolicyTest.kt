@@ -512,7 +512,8 @@ class MaintenancePolicyTest {
         // All former names use the same replacement path.
         assertEquals(true, cmd.contains(
             "if matches closepaw-heal-watchdog-v1 || matches closepaw-heal-watchdog-v2 || " +
-                "matches closepaw-heal-watchdog-v3 || matches closepaw-heal-watchdog-v4; then",
+                "matches closepaw-heal-watchdog-v3 || matches closepaw-heal-watchdog-v4 || " +
+                "matches closepaw-heal-watchdog-v5; then",
         ))
         assertEquals(true, cmd.contains("kill -TERM"))
         assertEquals(true, cmd.contains("timeout 21 sh -c 'flock 9'"))
@@ -549,7 +550,7 @@ class MaintenancePolicyTest {
         assertEquals(true, script.contains("pidof adbd"))
         assertEquals(true, script.contains("echo \"W \$we \${wup:-0} \${sp:-0}:\${st:-0} \${ap:-0} \$\$\" >> \"\$LOG\"; trim; };"))
         assertEquals(true, script.contains("w=\$((w+1)); if [ \"\$w\" -ge ${HealWatchdogPlan.WITNESS_EVERY_LOOPS} ]; then w=0; witness; fi;"))
-        assertEquals(450, HealWatchdogPlan.WITNESS_EVERY_LOOPS * HealWatchdogPlan.LOOP_S)
+        assertEquals(480, HealWatchdogPlan.WITNESS_EVERY_LOOPS * HealWatchdogPlan.LOOP_S)
         // The pre-existing log lines keep their exact shape; only rotation is factored out.
         assertEquals(true, script.contains("log() { echo \"\$(date +%s) watchdog_pid=\$\$ \$*\" >> \"\$LOG\"; trim; };"))
         assertEquals(false, script.contains("kill"))

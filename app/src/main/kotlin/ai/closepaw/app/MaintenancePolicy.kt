@@ -657,14 +657,16 @@ internal enum class WatchdogEnsureAction { NONE, DEPLOY, DEGRADED_ABSENT, DEGRAD
  * One instance runs at a time under the watchdog residency lock.
  */
 internal object HealWatchdogPlan {
-    /** v5 embeds the bounded server enumeration from [ShizukuServerForms.SERVER_PIDS_FN]. */
-    const val NAME = "closepaw-heal-watchdog-v5"
+    /** v6 keeps bounded server enumeration from [ShizukuServerForms.SERVER_PIDS_FN] and scans every 60 s. */
+    const val NAME = "closepaw-heal-watchdog-v6"
     private const val LEGACY_NAME = "closepaw-heal-watchdog-v1"
     private const val FORMER_WRITER_NAME = "closepaw-heal-watchdog-v2"
     /** The name-only counting watchdog (blind to unnamed servers); replaced like v1/v2. */
     internal const val FORMER_NAME_ONLY_COUNTER = "closepaw-heal-watchdog-v3"
     /** The name-and-class counter from before bounded reads. */
     internal const val FORMER_UNBOUNDED_COUNTER = "closepaw-heal-watchdog-v4"
+    /** The bounded counter with the 15-second loop. */
+    internal const val FORMER_FAST_LOOP_COUNTER = "closepaw-heal-watchdog-v5"
     /** A persisting degraded residency state is re-recorded at most this often. */
     const val DEGRADED_RECORD_INTERVAL_MS = 10 * 60_000L
     const val START_METHOD = "authorizeShizukuStart"
@@ -681,19 +683,18 @@ internal object HealWatchdogPlan {
     const val LOG_FILE = "/data/local/tmp/closepaw-heal-watchdog.log"
     /** Held (flock on fd 9) for the watchdog's whole life; a second instance exits at once. */
     const val INSTANCE_LOCK_FILE = "/data/local/tmp/closepaw-heal-watchdog.lock"
-    const val LOOP_S = 15
+    const val LOOP_S = 60
     /** Absent this long before the watchdog starts the server, leaving the first attempt to ClosePaw. */
     const val ABSENT_GRACE_S = 20
     /** Periodic check (in loops) for a live server whose binder never reached ClosePaw. */
-    const val CHECK_EVERY_LOOPS = 20
+    const val CHECK_EVERY_LOOPS = 5
     /**
-     * Witness line cadence, in loops (death-evidence bundle W-1, 2026-12-01): one line
-     * per [WITNESS_EVERY_LOOPS] × [LOOP_S] = 450 s, i.e. 192 lines/day. A witness line is
-     * at most ~48 B (~9 KB/day); with the periodic ask lines (~21 KB/day worst case) the
-     * combined stream stays under the 32 KiB the log rotation always retains, so the
-     * retained window covers at least 24 h even in the healthy steady state.
+     * One witness line every 8 × 60 = 480 s gives 180 lines/day at most ~48 B each
+     * (~9 KB/day). Periodic asks every 300 s (~288/day worst case) stay within ~21 KB/day.
+     * Together they fit under the 32 KiB log rotation always retains, covering at least
+     * 24 h in the healthy steady state.
      */
-    const val WITNESS_EVERY_LOOPS = 30
+    const val WITNESS_EVERY_LOOPS = 8
     const val STARTED_MARKER = "WATCHDOG_STARTED"
     const val RUNNING_MARKER = "WATCHDOG_RUNNING"
     const val METHOD = "selfRestart"
@@ -829,7 +830,7 @@ internal object HealWatchdogPlan {
         };
         p=§(cat $PID_FILE 2>/dev/null);
         if matches $NAME; then echo "$RUNNING_MARKER §p"; exit 0; fi;
-        if matches $LEGACY_NAME || matches $FORMER_WRITER_NAME || matches $FORMER_NAME_ONLY_COUNTER || matches $FORMER_UNBOUNDED_COUNTER; then
+        if matches $LEGACY_NAME || matches $FORMER_WRITER_NAME || matches $FORMER_NAME_ONLY_COUNTER || matches $FORMER_UNBOUNDED_COUNTER || matches $FORMER_FAST_LOOP_COUNTER; then
           kill -TERM "§p" || exit 1
           # A sleeping child of the former watchdog can still hold fd 9 after TERM.
           timeout 21 sh -c 'flock 9' 9>>$INSTANCE_LOCK_FILE || exit 1
@@ -953,7 +954,7 @@ internal object IdentityWitnessPlan {
           [ -d "/proc/§p" ] || return;
           name=§(head -c 8192 "/proc/§p/cmdline" 2>/dev/null | tr '\000' '\n' | tail -n 1);
           case "§name" in
-            "${HealWatchdogPlan.NAME}"|"${HealWatchdogPlan.FORMER_NAME_ONLY_COUNTER}"|"${HealWatchdogPlan.FORMER_UNBOUNDED_COUNTER}") sample "§p";;
+            "${HealWatchdogPlan.NAME}"|"${HealWatchdogPlan.FORMER_NAME_ONLY_COUNTER}"|"${HealWatchdogPlan.FORMER_UNBOUNDED_COUNTER}"|"${HealWatchdogPlan.FORMER_FAST_LOOP_COUNTER}") sample "§p";;
             '') echo '?';;
           esac;
         }
