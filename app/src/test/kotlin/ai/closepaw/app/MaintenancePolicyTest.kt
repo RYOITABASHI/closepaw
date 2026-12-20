@@ -842,9 +842,31 @@ class MaintenancePolicyTest {
         assertEquals(null, DeathWitnessPlan.decodeSnapshot(null))
     }
 
+    @Test fun deathHarvestRequiresBothTimestampsToDefer() {
+        assertTrue(DeathWitnessPlan.harvestDue(deathT0, null, null, deathT0))
+        assertTrue(DeathWitnessPlan.harvestDue(deathT0, null, deathT0, deathT0))
+        assertTrue(DeathWitnessPlan.harvestDue(deathT0, deathT0, null, deathT0))
+    }
+
+    @Test fun deathHarvestDefersUntilCooldownExpiresUnlessIncidentIsNew() {
+        val lastHarvest = deathT0 + 60_000L
+        fun due(elapsed: Long, deathOffset: Long) = DeathWitnessPlan.harvestDue(
+            lastHarvest + elapsed, lastHarvest, deathT0, deathT0 + deathOffset,
+        )
+        assertFalse(due(599_999L, 1_000L))
+        assertFalse(due(599_999L, 600_000L))
+        assertTrue(due(599_999L, 600_001L))
+        assertTrue(due(600_000L, 1_000L))
+    }
+
+    @Test fun deathLogcatSpoolKeepsFiveMinuteFloor() {
+        val spool = DeathWitnessPlan.buildLogcatSpoolCommand(deathT0, zone = java.time.ZoneId.of("Asia/Tokyo"))
+        assertTrue(spool.contains("-v epoch -T \"12-01 10:40:15.000\""))
+    }
+
     @Test fun deathHarvestCommandAndParserCoverAllSections() {
         val command = DeathWitnessPlan.buildHarvestCommand(deathT0)
-        assertTrue(command.contains("logcat -d -v threadtime -T \"12-01 10:40:15.000\""))
+        assertTrue(command.contains("logcat -d -v threadtime -T \"12-01 10:42:15.000\""))
         assertTrue(command.contains("dumpsys wifi"))
         assertTrue(command.contains("grep '^0::'"))
 
@@ -1031,7 +1053,7 @@ class MaintenancePolicyTest {
             ring = emptyList(),
             trigger = DeathTrigger.INSURANCE,
         )
-        val window = 60_000L
+        val window = 180_000L
         assertEquals(DeathCaptureAction.CAPTURE, DeathWitnessPlan.captureAction(null, deathT0, DeathTrigger.INSURANCE, window))
         assertEquals(DeathCaptureAction.UPGRADE_TO_DEATH,
             DeathWitnessPlan.captureAction(insurance, deathT0 + 1_000, DeathTrigger.BINDER_DEAD, window))

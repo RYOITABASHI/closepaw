@@ -167,6 +167,8 @@ internal class McpMaintenance(
     private val spoolBackoff = DeathWitnessPlan.SpoolBackoff()
     private var spoolGeneration = channel.connectionGeneration
     @Volatile private var lastAdbHostSpoolAtMs = 0L
+    @Volatile private var lastDeathHarvestAtMs: Long? = null
+    @Volatile private var lastDeathHarvestedDeathAtMs: Long? = null
     @Volatile private var deathWitnessRegistered = false
     @Volatile private var lastAdbWifiSetting: String? = null
     @Volatile private var lastAdbEnabledSetting: String? = null
@@ -774,7 +776,17 @@ internal class McpMaintenance(
             if (stageDeathSnapshot(surface, snapshot)) restaged++
         }
         var completed = 0
+        var deferred = 0
         for (snapshot in pending) {
+            val due = DeathWitnessPlan.harvestDue(
+                System.currentTimeMillis(), lastDeathHarvestAtMs,
+                lastDeathHarvestedDeathAtMs, snapshot.detectedAtMs,
+            )
+            if (!due) {
+                deferred++
+                Log.i(TAG, "Death witness harvest deferred (cooldown) snapshot_at_ms=${snapshot.detectedAtMs}")
+                continue
+            }
             val output = execOnSurface(
                 surface,
                 DeathWitnessPlan.buildHarvestCommand(snapshot.detectedAtMs),
@@ -786,10 +798,15 @@ internal class McpMaintenance(
             val done = DeathWitnessPlan.completeHarvest(snapshot, harvest)
             deathWitnessStore.saveSnapshot(done)
             stageDeathSnapshot(surface, done)
+            lastDeathHarvestAtMs = System.currentTimeMillis()
+            lastDeathHarvestedDeathAtMs = maxOf(
+                lastDeathHarvestedDeathAtMs ?: Long.MIN_VALUE, snapshot.detectedAtMs,
+            )
             completed++
             Log.i(TAG, "Death witness harvest complete snapshot_at_ms=${snapshot.detectedAtMs}")
         }
-        return "harvested=$completed/${pending.size} restaged=$restaged/${unstaged.size}"
+        return "harvested=$completed/${pending.size} restaged=$restaged/${unstaged.size}" +
+            if (deferred > 0) " deferred=$deferred" else ""
     }
 
     /**
@@ -2401,7 +2418,7 @@ internal class McpMaintenance(
         private const val REACCEPT_LAUNCH_TIMEOUT_MS = 5_000L
         private const val ADB_HOST_SPOOL_TIMEOUT_MS = 14_000L
         private const val DEATH_STAGE_TIMEOUT_MS = 10_000L
-        private const val DEATH_SNAPSHOT_DEDUPE_MS = 60_000L
+        private const val DEATH_SNAPSHOT_DEDUPE_MS = 180_000L
         private const val SURFACE_SHIZUKU = 1
         private const val SURFACE_CHANNEL = 2
 
