@@ -1,5 +1,7 @@
 package ai.closepaw.rpc
 
+import ai.closepaw.app.McpProbeSnapshot
+import ai.closepaw.app.McpServerController
 import java.time.Instant
 import java.util.UUID
 import kotlinx.coroutines.test.runTest
@@ -24,6 +26,62 @@ import org.junit.Test
  * FINAL failure bodies carry squad B's canonical status mapping.
  */
 class RpcMethodsTest {
+    @Test fun mcpHealthUsesConfirmedRecoveryAndMonotonicProbeEvidence() {
+        val running = McpServerController.State.Running(8768)
+        val pending = McpProbeSnapshot()
+        val success = pending.copy(
+            lastOutcomeAtMs = 100L, lastOutcomeWallMs = 1_000L,
+            lastProbeSuccessAtMs = 100L, lastProbeSuccessWallMs = 1_000L,
+        )
+        fun expect(
+            probe: McpProbeSnapshot, health: RpcHealth, evidence: String,
+            elapsedMs: Long = 300L, state: McpServerController.State = running,
+        ) {
+            val observation = mcpServiceHealth(state, probe, elapsedMs)
+            assertEquals(evidence, observation.evidence)
+            assertEquals(health, observation.health)
+        }
+        val recovering = success.copy(recovering = true, lastRestartAt = 1_100L)
+        expect(recovering, RpcHealth.UNHEALTHY, "SERVER_OFF", state = McpServerController.State.Off)
+        expect(recovering, RpcHealth.UNHEALTHY, "SERVER_FAILED", state = McpServerController.State.Failed("bind"))
+        expect(recovering, RpcHealth.UNHEALTHY, "LISTENER_RECOVERING")
+        expect(pending, RpcHealth.UNKNOWN, "PROBE_PENDING")
+        expect(success, RpcHealth.HEALTHY, "PROBE_OK", 90_100L)
+        expect(success, RpcHealth.DEGRADED, "PROBE_STALE", 90_101L)
+        val failing = success.copy(lastOutcomeAtMs = 200L, lastOutcomeWallMs = 1_100L, consecutiveProbeFailures = 1)
+        val observation = mcpServiceHealth(running, failing, 90_101L)
+        assertEquals(Instant.ofEpochMilli(1_100L), observation.checkedAt)
+        assertEquals(Instant.ofEpochMilli(1_000L), observation.lastSuccessAt)
+        expect(failing, RpcHealth.DEGRADED, "PROBE_FAILING", 90_101L)
+        expect(failing.copy(consecutiveProbeFailures = 2), RpcHealth.DEGRADED, "PROBE_FAILING")
+        expect(failing.copy(consecutiveProbeFailures = 4), RpcHealth.DEGRADED, "PROBE_FAILING")
+        expect(failing, RpcHealth.DEGRADED, "PROBE_STALE", 90_201L)
+    }
+
+    @Test fun mcpRpcReadsNeverRefreshTimestampsOrEraseRecoveredFailureWindow() {
+        val running = McpServerController.State.Running(8768)
+        val recovered = McpProbeSnapshot(
+            generation = 2L, lastOutcomeAtMs = 300L, lastOutcomeWallMs = 3_000L,
+            lastProbeSuccessAtMs = 300L, lastProbeSuccessWallMs = 3_000L,
+            failureWindowStartWallMs = 1_000L, lastFailureWallMs = 2_000L, restartCount = 1,
+        )
+        fun read(age: Long) = serviceHealth(
+            RpcService.MCP_SERVER, mcpServiceHealth(running, recovered, 300L + age), Instant.ofEpochMilli(3_000L + age),
+        )
+        val fresh = read(100L)
+        val stale = read(95_000L)
+        for (result in listOf(fresh, stale)) {
+            assertEquals(JsonPrimitive("1970-01-01T00:00:03Z"), result["checked_at"])
+            assertEquals(JsonPrimitive("1970-01-01T00:00:03Z"), result["last_success_at"])
+            assertEquals(JsonPrimitive("1970-01-01T00:00:01Z"), result["failure_window_start_at"])
+            assertEquals(JsonPrimitive("1970-01-01T00:00:02Z"), result["last_failure_at"])
+            assertEquals(JsonPrimitive(1L), result["restart_count"])
+        }
+        assertEquals(JsonPrimitive("PROBE_OK"), fresh["evidence"])
+        assertEquals(JsonPrimitive("PROBE_STALE"), stale["evidence"])
+        assertEquals(JsonPrimitive(95_000L), stale["diagnostic_age_ms"])
+    }
+
     @Test fun methodTable() {
         assertEquals(setOf(
             "get_device_state", "get_service_health", "get_wireless_debugging_state",
