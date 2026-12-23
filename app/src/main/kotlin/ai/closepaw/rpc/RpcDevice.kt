@@ -25,6 +25,8 @@ internal data class RpcServiceObservation(
     val errorCode: String? = null,
     val restartCount: Long? = null,
     val dependencies: Map<String, RpcHealth> = emptyMap(),
+    val failureWindowStartAt: Instant? = null,
+    val lastFailureAt: Instant? = null,
 )
 
 internal data class RpcDeviceSnapshot(

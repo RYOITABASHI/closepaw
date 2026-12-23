@@ -67,6 +67,8 @@ internal fun serviceHealth(service: RpcService, observation: RpcServiceObservati
     put("last_success_at", observation?.lastSuccessAt?.toString())
     put("error_code", observation?.errorCode)
     put("restart_count", observation?.restartCount)
+    observation?.failureWindowStartAt?.let { put("failure_window_start_at", it.toString()) }
+    observation?.lastFailureAt?.let { put("last_failure_at", it.toString()) }
     put("checked_at", observation?.checkedAt?.toString())
     put("diagnostic_age_ms", observation?.checkedAt?.let { Duration.between(it, now).toMillis().coerceAtLeast(0) })
     put("dependencies", buildJsonObject {

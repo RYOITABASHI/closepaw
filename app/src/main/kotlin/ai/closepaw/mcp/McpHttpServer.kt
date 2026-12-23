@@ -31,6 +31,7 @@ class McpHttpServer(
     private val port: Int = McpHandler.DEFAULT_PORT,
     private val bindAddress: InetAddress = InetAddress.getByName("0.0.0.0"),
     private val onError: (String) -> Unit = {},
+    private val onAcceptExit: (String) -> Unit = {},
 ) {
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var acceptThread: Thread? = null
@@ -43,6 +44,8 @@ class McpHttpServer(
 
     val inFlightCount: Int get() = clients?.size ?: 0
     val isRunning: Boolean get() = serverSocket?.isClosed == false
+    @Volatile var lastAcceptAtMs: Long? = null
+        private set
 
     /** The bound port (useful when started with port 0), or -1 when stopped. */
     val boundPort: Int get() = serverSocket?.takeIf { !it.isClosed }?.localPort ?: -1
@@ -77,6 +80,7 @@ class McpHttpServer(
             val period = McpSocketDeadlines.SWEEP_MS
             scheduleWithFixedDelay({ registry.reap() }, period, period, TimeUnit.MILLISECONDS)
         }
+        lastAcceptAtMs = null
         serverSocket = socket
         pool = executor
         parsePool = parser
@@ -114,21 +118,15 @@ class McpHttpServer(
         stopExecutor: ThreadPoolExecutor,
         registry: McpSocketRegistry,
     ) {
-        while (!socket.isClosed) {
-            val client = try {
-                socket.accept()
-            } catch (e: SocketException) {
-                break // closed by stop()
-            } catch (e: IOException) {
-                onError("accept failed: ${e.javaClass.simpleName}")
-                continue
-            }
-            if (!registry.register(client)) break
+        superviseAccepts({ socket.isClosed }, socket::accept, onError, onAcceptExit) { client ->
+            lastAcceptAtMs = System.nanoTime() / 1_000_000L
+            if (!registry.register(client)) return@superviseAccepts false
             try {
                 parser.execute { serve(client, executor, stopExecutor, registry) }
             } catch (e: RejectedExecutionException) {
                 registry.release(client)
             }
+            true
         }
     }
 
@@ -303,5 +301,42 @@ class McpHttpServer(
             431 -> "Request Header Fields Too Large"
             else -> if (status >= 500) "Internal Server Error" else "Status"
         }
+    }
+}
+
+/** Only failures from accept itself are retryable. A closed listener belongs to stop(). */
+internal fun <T> superviseAccepts(
+    isClosed: () -> Boolean,
+    accept: () -> T,
+    onError: (String) -> Unit,
+    onAcceptExit: (String) -> Unit,
+    admit: (T) -> Boolean,
+) {
+    var failures = 0
+    var reason: String? = null
+    try {
+        while (!isClosed()) {
+            val client = try {
+                accept()
+            } catch (e: SocketException) {
+                reason = "accept socket exception"
+                break
+            } catch (e: IOException) {
+                onError("accept failed: ${e.javaClass.simpleName}")
+                if (++failures < 10) continue
+                reason = "accept not progressing"
+                break
+            }
+            failures = 0
+            if (!admit(client)) {
+                reason = "accept registration rejected"
+                break
+            }
+        }
+    } catch (e: Throwable) {
+        reason = "accept loop failed: ${e.javaClass.simpleName}"
+        onError(reason)
+    } finally {
+        if (!isClosed()) reason?.let(onAcceptExit)
     }
 }

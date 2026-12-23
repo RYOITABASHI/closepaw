@@ -7,6 +7,7 @@ import ai.closepaw.adb.discoverAdbPort
 import ai.closepaw.app.AgentService
 import ai.closepaw.app.McpDeviceOps
 import ai.closepaw.app.McpMaintenance
+import ai.closepaw.app.McpProbeSnapshot
 import ai.closepaw.app.McpServerController
 import ai.closepaw.app.canWriteSecureSettings
 import ai.closepaw.mcp.ADB_WIFI_ENABLED
@@ -190,12 +191,9 @@ internal class AndroidRpcDevice(context: Context) : RpcDevice {
             else -> RpcHealth.UNKNOWN
         }
         val vdActive = worker?.rpcVirtualDisplayActive() == true
-        val mcp = when (McpServerController.state.value) {
-            is McpServerController.State.Running -> RpcServiceObservation(RpcHealth.HEALTHY, "SERVER_RUNNING", now, now)
-            is McpServerController.State.Failed ->
-                RpcServiceObservation(RpcHealth.UNHEALTHY, "SERVER_FAILED", now, errorCode = "SERVER_FAILED")
-            McpServerController.State.Off -> RpcServiceObservation(RpcHealth.UNHEALTHY, "SERVER_OFF", now)
-        }
+        val mcp = mcpServiceHealth(
+            McpServerController.state.value, McpServerController.probeSnapshot, SystemClock.elapsedRealtime(),
+        )
         return mapOf(
             RpcService.MCP_SERVER to mcp,
             RpcService.ACCESSIBILITY to RpcServiceObservation(
@@ -239,4 +237,40 @@ internal class AndroidRpcDevice(context: Context) : RpcDevice {
     } catch (_: Settings.SettingNotFoundException) {
         null
     }
+}
+
+/** Only probe machinery supplies timestamps. Reading health can age evidence but cannot renew it. */
+internal fun mcpServiceHealth(
+    state: McpServerController.State,
+    probe: McpProbeSnapshot,
+    elapsedMs: Long,
+): RpcServiceObservation {
+    val outcome = probe.lastOutcomeAtMs
+    val (health, evidence) = when (state) {
+        McpServerController.State.Off -> RpcHealth.UNHEALTHY to "SERVER_OFF"
+        is McpServerController.State.Failed -> RpcHealth.UNHEALTHY to "SERVER_FAILED"
+        is McpServerController.State.Running -> when {
+            probe.recovering -> RpcHealth.UNHEALTHY to "LISTENER_RECOVERING"
+            outcome == null -> RpcHealth.UNKNOWN to "PROBE_PENDING"
+            elapsedMs - outcome > 90_000L -> RpcHealth.DEGRADED to "PROBE_STALE"
+            // Even a long streak can be worker pressure. Only the monitor confirms a failure.
+            probe.consecutiveProbeFailures > 0 -> RpcHealth.DEGRADED to "PROBE_FAILING"
+            probe.lastProbeSuccessAtMs == outcome -> RpcHealth.HEALTHY to "PROBE_OK"
+            else -> RpcHealth.UNKNOWN to "PROBE_PENDING"
+        }
+    }
+    val checked = when {
+        state !is McpServerController.State.Running -> null
+        probe.recovering -> probe.lastRestartAt
+        else -> probe.lastOutcomeWallMs
+    }
+    return RpcServiceObservation(
+        health, evidence,
+        checkedAt = checked?.let(Instant::ofEpochMilli),
+        lastSuccessAt = probe.lastProbeSuccessWallMs?.let(Instant::ofEpochMilli),
+        errorCode = "SERVER_FAILED".takeIf { state is McpServerController.State.Failed },
+        restartCount = probe.restartCount.toLong(),
+        failureWindowStartAt = probe.failureWindowStartWallMs?.let(Instant::ofEpochMilli),
+        lastFailureAt = probe.lastFailureWallMs?.let(Instant::ofEpochMilli),
+    )
 }
