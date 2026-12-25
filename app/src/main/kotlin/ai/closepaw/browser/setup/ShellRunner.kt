@@ -1,16 +1,13 @@
 package ai.closepaw.browser.setup
 
+import ai.closepaw.platform.virtualdisplay.ShizukuProcess
 import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.util.concurrent.TimeUnit
-import rikka.shizuku.Shizuku
 
 /**
- * Shared `Process`-style shell runner backed by `Shizuku.newProcess`. Centralizes the reflection
- * that is duplicated across [ai.closepaw.browser.cdp.shizuku.ShizukuChromeRunningProbe] and
- * [ai.closepaw.platform.virtualdisplay.ShizukuShellExecutor]: `newProcess` is private on some
- * Shizuku builds and public on others; we resolve via reflection so both shapes work.
+ * Shared `Process`-style shell runner backed by [ShizukuProcess].
  *
  * Concrete consumers in this package: [CommandLineWriter] (write `chrome-command-line`),
  * [ChromeFlagDeepLink] (`am start` fallback), and [ChromeCdpProbe]'s OEM fallback that reads
@@ -25,7 +22,7 @@ interface ShellRunner {
 }
 
 /**
- * Production [ShellRunner] using Shizuku's shell-uid `newProcess`. Blocking; callers MUST
+ * Production [ShellRunner] using a shell-uid [ShizukuProcess]. Blocking; callers MUST
  * dispatch to `Dispatchers.IO` themselves — keeping the dispatch decision at the call site is
  * cheaper than nesting another `withContext(IO)` here.
  */
@@ -34,8 +31,8 @@ internal class ShizukuShellRunner(
 ) : ShellRunner {
 
     override suspend fun run(command: Array<String>): ShellRunner.ShellResult {
-        val process = runCatching { newProcessViaShizuku(command) }.getOrElse {
-            Log.w(TAG, "Shizuku newProcess failed: ${command.joinToString(" ")}", it)
+        val process = runCatching { ShizukuProcess.start(command) }.getOrElse {
+            Log.w(TAG, "Shizuku process start failed: ${command.joinToString(" ")}", it)
             return ShellRunner.ShellResult(exitCode = -1, stdout = "")
         }
         return try {
@@ -44,25 +41,6 @@ internal class ShizukuShellRunner(
             Log.w(TAG, "shell failed: ${command.joinToString(" ")}", e)
             ShellRunner.ShellResult(exitCode = -1, stdout = "")
         }
-    }
-
-    private fun newProcessViaShizuku(command: Array<String>): Process {
-        val cls = Shizuku::class.java
-        val method = runCatching {
-            cls.getMethod(
-                "newProcess",
-                Array<String>::class.java,
-                Array<String>::class.java,
-                String::class.java,
-            )
-        }.getOrNull() ?: cls.getDeclaredMethod(
-            "newProcess",
-            Array<String>::class.java,
-            Array<String>::class.java,
-            String::class.java,
-        )
-        method.isAccessible = true
-        return method.invoke(null, command, null, null) as Process
     }
 
     companion object {

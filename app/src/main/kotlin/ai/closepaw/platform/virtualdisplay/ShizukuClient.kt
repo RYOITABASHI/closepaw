@@ -355,8 +355,7 @@ class ShizukuClient {
     /**
      * Execute a shell command via Shizuku.
      *
-     * Prefers Shizuku.newProcess() direct API when available; falls back to reflection for
-     * compatibility. Logs non-zero exit codes and exceptions.
+     * Logs non-zero exit codes and exceptions.
      *
      * @return Exit code of the command, or -1 on failure
      */

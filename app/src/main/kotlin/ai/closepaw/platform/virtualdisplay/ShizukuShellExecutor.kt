@@ -4,7 +4,6 @@ import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.util.concurrent.TimeUnit
-import rikka.shizuku.Shizuku
 
 /**
  * Bounded stdout capture of a shell command run through Shizuku (mirrors the adb
@@ -27,7 +26,7 @@ internal class ShizukuShellExecutor {
         fun execute(command: Array<String>, quiet: Boolean = false): Int {
                 val shown = if (quiet) command.first() else command.joinToString(" ")
                 return try {
-                        val process = newProcessViaShizuku(command)
+                        val process = ShizukuProcess.start(command)
                         if (!waitForProcess(process, 30, TimeUnit.SECONDS)) {
                                 process.destroy()
                                 Log.e(TAG, "Shell command timed out: $shown")
@@ -62,21 +61,7 @@ internal class ShizukuShellExecutor {
                 maxOutputBytes: Int = MAX_CAPTURED_OUTPUT_BYTES,
         ): ShizukuShellResult {
                 return try {
-                        val process = newProcessViaShizuku(command)
-                        val stdout = BoundedCapture(maxOutputBytes)
-                        val stderr = BoundedCapture(maxOutputBytes)
-                        val outThread = drainAsync(process.inputStream, stdout)
-                        val errThread = drainAsync(process.errorStream, stderr)
-                        if (!waitForProcess(process, timeoutMs, TimeUnit.MILLISECONDS)) {
-                                process.destroy()
-                                outThread.join(DRAIN_JOIN_MS)
-                                errThread.join(DRAIN_JOIN_MS)
-                                Log.e(TAG, "Shell command timed out: ${command.firstOrNull()}")
-                                return ShizukuShellResult(stdout.text(), null, stdout.truncated)
-                        }
-                        outThread.join(DRAIN_JOIN_MS)
-                        errThread.join(DRAIN_JOIN_MS)
-                        ShizukuShellResult(stdout.text(), process.exitValue(), stdout.truncated)
+                        capture(ShizukuProcess.start(command), command.firstOrNull(), timeoutMs, maxOutputBytes)
                 } catch (e: Exception) {
                         Log.e(
                                 TAG,
@@ -86,14 +71,39 @@ internal class ShizukuShellExecutor {
                 }
         }
 
+        /** [executeCapturing] once started; both streams are closed by their drain threads. */
+        internal fun capture(
+                process: Process,
+                program: String?,
+                timeoutMs: Long,
+                maxOutputBytes: Int = MAX_CAPTURED_OUTPUT_BYTES,
+        ): ShizukuShellResult {
+                val stdout = BoundedCapture(maxOutputBytes)
+                val stderr = BoundedCapture(maxOutputBytes)
+                val outThread = drainAsync(process.inputStream, stdout)
+                val errThread = drainAsync(process.errorStream, stderr)
+                if (!waitForProcess(process, timeoutMs, TimeUnit.MILLISECONDS)) {
+                        process.destroy()
+                        outThread.join(DRAIN_JOIN_MS)
+                        errThread.join(DRAIN_JOIN_MS)
+                        Log.e(TAG, "Shell command timed out: $program")
+                        return ShizukuShellResult(stdout.text(), null, stdout.truncated)
+                }
+                outThread.join(DRAIN_JOIN_MS)
+                errThread.join(DRAIN_JOIN_MS)
+                return ShizukuShellResult(stdout.text(), process.exitValue(), stdout.truncated)
+        }
+
         private fun drainAsync(stream: InputStream, capture: BoundedCapture): Thread =
                 Thread {
                                 try {
-                                        val chunk = ByteArray(8192)
-                                        while (true) {
-                                                val count = stream.read(chunk)
-                                                if (count < 0) break
-                                                capture.append(chunk, count)
+                                        stream.use {
+                                                val chunk = ByteArray(8192)
+                                                while (true) {
+                                                        val count = it.read(chunk)
+                                                        if (count < 0) break
+                                                        capture.append(chunk, count)
+                                                }
                                         }
                                 } catch (_: Exception) {
                                         // Stream closed by destroy(); keep what was captured.
@@ -162,32 +172,5 @@ internal class ShizukuShellExecutor {
                 } while (rem > 0)
 
                 return false
-        }
-
-        /**
-         * Obtain a Process via Shizuku.
-         *
-         * Some Shizuku versions expose newProcess as a public method, while others keep it private.
-         */
-        private fun newProcessViaShizuku(command: Array<String>): Process {
-                val shizukuClass = Shizuku::class.java
-                val method =
-                        runCatching {
-                                        shizukuClass.getMethod(
-                                                "newProcess",
-                                                Array<String>::class.java,
-                                                Array<String>::class.java,
-                                                String::class.java
-                                        )
-                                }
-                                .getOrNull()
-                                ?: shizukuClass.getDeclaredMethod(
-                                        "newProcess",
-                                        Array<String>::class.java,
-                                        Array<String>::class.java,
-                                        String::class.java
-                                )
-                method.isAccessible = true
-                return method.invoke(null, command, null, null) as Process
         }
 }
