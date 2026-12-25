@@ -1,5 +1,6 @@
 package ai.closepaw.browser.cdp.shizuku
 
+import ai.closepaw.platform.virtualdisplay.ShizukuProcess
 import android.content.pm.PackageManager
 import android.os.SystemClock
 import java.io.File
@@ -101,7 +102,7 @@ class ShizukuChromeRunningProbe(
 ) : () -> ChromeRunningResult {
 
     override fun invoke(): ChromeRunningResult {
-        val process = runCatching { invokeShizukuNewProcess(arrayOf("pidof", chromePackage)) }
+        val process = runCatching { ShizukuProcess.start(arrayOf("pidof", chromePackage)) }
             .getOrNull()
             ?: return ChromeRunningResult.Unknown
         return try {
@@ -115,25 +116,6 @@ class ShizukuChromeRunningProbe(
         } finally {
             runCatching { process.destroy() }
         }
-    }
-
-    private fun invokeShizukuNewProcess(command: Array<String>): Process {
-        val cls = Shizuku::class.java
-        val method = runCatching {
-            cls.getMethod(
-                "newProcess",
-                Array<String>::class.java,
-                Array<String>::class.java,
-                String::class.java,
-            )
-        }.getOrNull() ?: cls.getDeclaredMethod(
-            "newProcess",
-            Array<String>::class.java,
-            Array<String>::class.java,
-            String::class.java,
-        )
-        method.isAccessible = true
-        return method.invoke(null, command, null, null) as Process
     }
 
     companion object {
