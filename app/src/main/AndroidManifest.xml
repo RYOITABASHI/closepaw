@@ -14,7 +14,7 @@
     <!-- MCP degraded mode: declarations only; each takes effect after an adb pm grant -->
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
 
-    <!-- Keeps the agent's virtual display (not the phone's screen) awake during a session -->
+    <!-- Keeps the agent's virtual display usable during a session while the phone is locked -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />

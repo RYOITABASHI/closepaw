@@ -74,9 +74,9 @@ class VdLockedScreenTest {
             every { getSystemService(DisplayManager::class.java) } returns displays
             every { createDisplayContext(display) } returns vdContext
         }
-        val keepAwake = VdKeepAwake(context)
+        val keepAwake = VdKeepAwake(context) { 3 }
 
-        keepAwake.acquire(112)
+        assertThat(keepAwake.acquire(112)).isTrue()
         keepAwake.release()
         keepAwake.release()
 
@@ -84,6 +84,18 @@ class VdLockedScreenTest {
         verify(exactly = 1) { lock.release() }
         // Never the service's own PowerManager: that one is bound to the main screen.
         verify(exactly = 0) { context.getSystemService(PowerManager::class.java) }
+    }
+
+    @Test
+    fun `keep awake refuses a display in the main screen's group or an unknown group`() {
+        val display = mockk<Display>(relaxed = true)
+        val displays = mockk<DisplayManager> { every { getDisplay(112) } returns display }
+        val context = mockk<Context> { every { getSystemService(DisplayManager::class.java) } returns displays }
+
+        assertThat(VdKeepAwake(context) { 0 }.acquire(112)).isFalse()
+        assertThat(VdKeepAwake(context) { null }.acquire(112)).isFalse()
+
+        verify(exactly = 0) { context.createDisplayContext(any()) }
     }
 
     @Test

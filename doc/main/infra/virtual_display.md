@@ -133,10 +133,22 @@ Long-press and swipe track gesture ownership after `ACTION_DOWN`. On cancellatio
 - The VD requests `VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED` (API 33+) as an optional flag. The keyguard
   is not applied to the VD; the phone's own lock is never dismissed. A rejected flag is dropped and
   the VD is created as before.
-- `VdKeepAwake` holds a screen wake lock on the VD's own power group while the VD exists, so its apps
-  stay resumed after the main screen goes off. It never targets display 0.
-- Side effect: the device-wide wakefulness can stay awake after the main screen goes off, so the
-  deferred display-0 return also watches display 0's own state, not only `ACTION_SCREEN_OFF`.
+- `OWN_DISPLAY_GROUP` is only a request. On Android 17 (One UI, Fold6) the platform's
+  `separate_timeouts` feature first looks for a group with the same name; a VD has no name, so it
+  joins the main screen's group 0 and sleeps whenever the phone sleeps. A virtual device would get
+  its own group, but the platform creates one for the shell only when no screen lock is set, so
+  ClosePaw does not use it.
+- A VD that does have its own group: `VdKeepAwake` holds a screen wake lock on that group only.
+- A VD in the main screen's group: `LockedScreenHold` keeps the phone awake with the main panel
+  powered off (`cmd display power-off 0`), only while the phone is already locked and its screen is
+  off. An unlocked phone is never held awake, so its timeout and auto-lock are unchanged, and the
+  keyguard is never touched. The hold ends when the user unlocks, when the phone goes to sleep
+  (power button), on a call or alarm, after 60 minutes, or when the VD closes.
+- Side effects of the hold: the lock screen lights up for a moment when it starts; the first press
+  of the power button puts the phone to sleep and the second one shows the lock screen; the touch
+  panel may still react while it is dark.
+- The device-wide wakefulness stays awake during either hold, so the deferred display-0 return also
+  watches display 0's own state, not only `ACTION_SCREEN_OFF`.
 - The save-draft routine still refuses to start on a locked phone (`RESULT_DEVICE_LOCKED`).
 
 ## ShizukuClient

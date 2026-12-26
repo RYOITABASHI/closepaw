@@ -212,6 +212,7 @@ class VirtualDisplayPlatform(
         private const val DISPLAY_IME_POLICY_HIDE = 2
 
         private const val SURFACE_READY_DELAY_MS = 200L
+        private const val SCREEN_COMMAND_TIMEOUT_MS = 5_000L
         private const val VD_START_HEAL_WAIT_MS = 30_000L
         private const val IMAGE_READER_MAX_IMAGES = 2
     }
@@ -253,8 +254,8 @@ class VirtualDisplayPlatform(
     /**
      * Build 59 deferred task return: ACTION_SCREEN_OFF receiver, registered only while the
      * restorer holds a deferred restore (and unregistered when it clears or the VD stops).
-     * The broadcast follows the device-wide wakefulness, which [keepAwake] can hold awake after the
-     * main screen goes off, so the main screen's own state is watched as well.
+     * The broadcast follows the device-wide wakefulness, which [keepAwake] or [lockedScreenHold] can
+     * hold awake after the main screen goes off, so the main screen's own state is watched as well.
      * Guarded by [deferralLock].
      */
     private var screenOffReceiver: BroadcastReceiver? = null
@@ -263,6 +264,15 @@ class VirtualDisplayPlatform(
 
     /** Runs deferred-restore triggers off the caller's thread; never cancelled (jobs are short). */
     private val deferralScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    /** For a VD in the main screen's power group, where [keepAwake] must not be used. */
+    private val lockedScreenHold = LockedScreenHold(
+            AndroidLockedScreenDevice(service) { command ->
+                shizuku.executeShellCommandCapturing(arrayOf("sh", "-c", command), SCREEN_COMMAND_TIMEOUT_MS)
+                        .exitCode == 0
+            },
+            CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    )
 
     /** Deferral work launched and not yet ended (see [launchDeferralWork]). */
     private val deferralWorkRunning = java.util.concurrent.atomic.AtomicInteger(0)
@@ -547,7 +557,7 @@ class VirtualDisplayPlatform(
                     )
                     check(id > 0) { "Failed to create virtual display (returned $id)" }
                     Log.i(TAG, "VD lifecycle source=${if (owner == null) "SHIZUKU" else "HELPER"} displayId=$id")
-                    keepAwake.acquire(id)
+                    if (!keepAwake.acquire(id)) lockedScreenHold.start()
 
                     // Apply initial HIDE before anything can launch on the VD.
                     synchronized(imePolicyLock) {
@@ -567,7 +577,7 @@ class VirtualDisplayPlatform(
                                     }
                                     Log.e(TAG, "Shizuku binder died! displayId=$id")
                                     arbiter.markBroken("Shizuku binder died")
-                                    keepAwake.release()
+                                    stopKeepingAwake()
                                     taskHelperOwnership.capture()
                                 }
                                 val broken = arbiter.state as? VdState.Broken
@@ -724,7 +734,7 @@ class VirtualDisplayPlatform(
             val running = arbiter.state as? VdState.Running ?: return
             if (helperDisplay !== owner || running.displayId != owner.displayId) return
             arbiter.markBroken(reason)
-            keepAwake.release()
+            stopKeepingAwake()
             taskHelperOwnership.capture()
         }
         Log.w(TAG, reason)
@@ -750,8 +760,13 @@ class VirtualDisplayPlatform(
         }
     }
 
-    private fun releaseDisplay(displayId: Int) {
+    private fun stopKeepingAwake() {
         keepAwake.release()
+        lockedScreenHold.stop()
+    }
+
+    private fun releaseDisplay(displayId: Int) {
+        stopKeepingAwake()
         taskTracker.clear()
         synchronized(imePolicyLock) {
             helperDeathWatch?.cancel()
@@ -1235,7 +1250,7 @@ class VirtualDisplayPlatform(
 
     /**
      * Whether the main screen is on; unknown counts as on (the safe side). The device-wide flag
-     * alone is not enough: it stays true while [keepAwake] holds the VD's power group awake.
+     * alone is not enough: it stays true while [keepAwake] or [lockedScreenHold] is active.
      */
     private fun isScreenInteractive(): Boolean = try {
         !isMainScreenDark(
