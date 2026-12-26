@@ -7,6 +7,11 @@ on:
         description: 'Override the prerelease tag (default shelly-v0.1.0-<run_number>)'
         required: false
         default: ''
+      publish:
+        description: 'Publish a prerelease (off: signed APK as a workflow artifact only)'
+        type: boolean
+        required: false
+        default: false
   push:
     branches:
       - shelly-trusted-caller
@@ -133,6 +138,7 @@ jobs:
             ${{ runner.temp }}/certs.txt
 
   publish:
+    if: github.event_name == 'push' || inputs.publish
     needs: [test, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
