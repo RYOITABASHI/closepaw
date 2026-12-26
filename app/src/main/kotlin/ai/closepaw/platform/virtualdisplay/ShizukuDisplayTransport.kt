@@ -10,9 +10,12 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Fail-open creation with optional display flags: [create] (returns a display id, < 0 on
- * failure) is tried with [flags] | [optionalFlags]; if that fails it is retried once with
- * [flags] alone and [onRejected] is told which optional flags were dropped. Without optional
+ * failure) is tried with [flags] | [optionalFlags]; if that fails it is retried with
+ * [flags] alone and [onRejected] is told which optional flags were rejected. Without optional
  * flags this is exactly one [create] call with [flags] (the pre-build-61 behavior).
+ *
+ * [VD_ALWAYS_UNLOCKED_FLAG] is independent of the other optional flags: when both are requested
+ * and rejected together, each is tried without the other before both are dropped.
  */
 internal fun createWithOptionalFlags(
         flags: Int,
@@ -21,10 +24,13 @@ internal fun createWithOptionalFlags(
         create: (Int) -> Int,
 ): Int {
         val extra = optionalFlags and flags.inv()
-        if (extra == 0) return create(flags)
-        val id = create(flags or extra)
-        if (id >= 0) return id
-        onRejected(extra)
+        val unlocked = extra and VD_ALWAYS_UNLOCKED_FLAG
+        val attempts = listOf(extra, unlocked, extra and VD_ALWAYS_UNLOCKED_FLAG.inv()).filter { it != 0 }.distinct()
+        for (attempt in attempts) {
+                val id = create(flags or attempt)
+                if (id >= 0) return id
+                onRejected(attempt)
+        }
         return create(flags)
 }
 
@@ -60,7 +66,7 @@ internal class ShizukuDisplayTransport(
 
         /**
          * [optionalFlags] (e.g. the API 34+ focus-isolation flags) are requested together with
-         * [flags]; a creation that fails with them is retried once with [flags] alone, so a
+         * [flags]; a creation that fails with them falls back to [flags] alone, so a
          * rejected optional flag never aborts VD creation (see [createWithOptionalFlags]).
          */
         fun createVirtualDisplay(
@@ -80,7 +86,7 @@ internal class ShizukuDisplayTransport(
                                 Log.w(
                                         TAG,
                                         "createVirtualDisplay with optional flags 0x${Integer.toHexString(rejected)} " +
-                                                "failed; retrying without them"
+                                                "failed; retrying with fewer"
                                 )
                         }
                 ) { attemptFlags ->

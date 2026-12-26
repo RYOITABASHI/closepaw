@@ -6,8 +6,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
 import android.media.ImageReader
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.Display
@@ -121,6 +124,20 @@ internal fun vdOptionalDisplayFlags(sdkInt: Int, backgroundRun: Boolean): Int =
         if (backgroundRun && sdkInt >= 34) VD_FOCUS_ISOLATION_FLAGS else 0
 
 /**
+ * VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED (1 shl 12): hidden, API 33+, needs OWN_DISPLAY_GROUP and the
+ * ADD_ALWAYS_UNLOCKED_DISPLAY permission (held by the shell). The keyguard is not applied to the
+ * VD, so its apps stay resumed and readable while the phone is locked. The phone's own lock is not
+ * dismissed or weakened. The main screen still needs the owner's unlock.
+ */
+internal const val VD_ALWAYS_UNLOCKED_FLAG = 1 shl 12
+
+internal fun vdAlwaysUnlockedFlag(sdkInt: Int): Int = if (sdkInt >= 33) VD_ALWAYS_UNLOCKED_FLAG else 0
+
+/** Main-screen states in which nobody can see it (off, or the always-on clock). */
+internal fun isMainScreenDark(state: Int?): Boolean =
+        state == Display.STATE_OFF || state == Display.STATE_DOZE || state == Display.STATE_DOZE_SUSPEND
+
+/**
  * AndroidPlatform running on a session-owned virtual display.
  *
  * Lifecycle is serialized through [VdLifecycleArbiter]: start/stop take exclusive access,
@@ -213,6 +230,7 @@ class VirtualDisplayPlatform(
         shizuku.attachTaskHelperWriter(it::write) { it.isAlive }
     }
     @Volatile private var helperDisplay: HelperVirtualDisplayPlatform? = null
+    private val keepAwake = VdKeepAwake(service)
     private var helperDeathWatch: Job? = null
     private var unsettledDisplay: TaskHelperSession.Connection? = null
     @Volatile private var hasRunDisplay = false
@@ -235,9 +253,12 @@ class VirtualDisplayPlatform(
     /**
      * Build 59 deferred task return: ACTION_SCREEN_OFF receiver, registered only while the
      * restorer holds a deferred restore (and unregistered when it clears or the VD stops).
+     * The broadcast follows the device-wide wakefulness, which [keepAwake] can hold awake after the
+     * main screen goes off, so the main screen's own state is watched as well.
      * Guarded by [deferralLock].
      */
     private var screenOffReceiver: BroadcastReceiver? = null
+    private var mainScreenListener: DisplayManager.DisplayListener? = null
     private val deferralLock = Any()
 
     /** Runs deferred-restore triggers off the caller's thread; never cancelled (jobs are short). */
@@ -496,7 +517,7 @@ class VirtualDisplayPlatform(
                     val optionalFlags = vdOptionalDisplayFlags(
                             Build.VERSION.SDK_INT,
                             backgroundRun = sessionConfig.preserveMainDisplayTasks || sessionConfig.isolateFocus,
-                    )
+                    ) or vdAlwaysUnlockedFlag(Build.VERSION.SDK_INT)
                     if (VirtualDisplayLifecyclePolicy.useHelper(
                                     Build.VERSION.SDK_INT, VirtualDisplayLifecyclePolicy.HELPER_ENABLED,
                             )) {
@@ -526,6 +547,7 @@ class VirtualDisplayPlatform(
                     )
                     check(id > 0) { "Failed to create virtual display (returned $id)" }
                     Log.i(TAG, "VD lifecycle source=${if (owner == null) "SHIZUKU" else "HELPER"} displayId=$id")
+                    keepAwake.acquire(id)
 
                     // Apply initial HIDE before anything can launch on the VD.
                     synchronized(imePolicyLock) {
@@ -545,6 +567,7 @@ class VirtualDisplayPlatform(
                                     }
                                     Log.e(TAG, "Shizuku binder died! displayId=$id")
                                     arbiter.markBroken("Shizuku binder died")
+                                    keepAwake.release()
                                     taskHelperOwnership.capture()
                                 }
                                 val broken = arbiter.state as? VdState.Broken
@@ -701,6 +724,7 @@ class VirtualDisplayPlatform(
             val running = arbiter.state as? VdState.Running ?: return
             if (helperDisplay !== owner || running.displayId != owner.displayId) return
             arbiter.markBroken(reason)
+            keepAwake.release()
             taskHelperOwnership.capture()
         }
         Log.w(TAG, reason)
@@ -727,6 +751,7 @@ class VirtualDisplayPlatform(
     }
 
     private fun releaseDisplay(displayId: Int) {
+        keepAwake.release()
         taskTracker.clear()
         synchronized(imePolicyLock) {
             helperDeathWatch?.cancel()
@@ -1129,6 +1154,7 @@ class VirtualDisplayPlatform(
                     service.registerReceiver(receiver, filter)
                 }
                 screenOffReceiver = receiver
+                registerMainScreenListenerLocked()
                 true
             } catch (e: Exception) {
                 Log.w(TAG, "screen-off receiver registration failed; restoring now instead of deferring", e)
@@ -1161,8 +1187,43 @@ class VirtualDisplayPlatform(
         synchronized(deferralLock) { unregisterScreenOffReceiverLocked() }
     }
 
+    /** Call with [deferralLock] held. Best effort: [screenOffReceiver] is already registered. */
+    private fun registerMainScreenListenerLocked() {
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId != Display.DEFAULT_DISPLAY || isScreenInteractive()) return
+                // One trigger per registration, as for the broadcast: a display changes often.
+                val first = synchronized(deferralLock) {
+                    (mainScreenListener === this).also { if (it) unregisterMainScreenListenerLocked() }
+                }
+                if (first) onScreenOff()
+            }
+        }
+        try {
+            val displays = service.getSystemService(DisplayManager::class.java) ?: return
+            displays.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
+            mainScreenListener = listener
+        } catch (e: Exception) {
+            Log.w(TAG, "main screen listener registration failed", e)
+        }
+    }
+
+    /** Call with [deferralLock] held. */
+    private fun unregisterMainScreenListenerLocked() {
+        val listener = mainScreenListener ?: return
+        mainScreenListener = null
+        try {
+            service.getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(listener)
+        } catch (e: Exception) {
+            Log.w(TAG, "main screen listener was not registered", e)
+        }
+    }
+
     /** Call with [deferralLock] held. */
     private fun unregisterScreenOffReceiverLocked() {
+        unregisterMainScreenListenerLocked()
         val receiver = screenOffReceiver ?: return
         screenOffReceiver = null
         try {
@@ -1172,9 +1233,14 @@ class VirtualDisplayPlatform(
         }
     }
 
-    /** Whether the device is interactive (screen on); unknown counts as on (the safe side). */
+    /**
+     * Whether the main screen is on; unknown counts as on (the safe side). The device-wide flag
+     * alone is not enough: it stays true while [keepAwake] holds the VD's power group awake.
+     */
     private fun isScreenInteractive(): Boolean = try {
-        (service.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager)?.isInteractive ?: true
+        !isMainScreenDark(
+                service.getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)?.state
+        ) && (service.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager)?.isInteractive ?: true
     } catch (e: Exception) {
         true
     }

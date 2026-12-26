@@ -128,6 +128,17 @@ Long-press and swipe track gesture ownership after `ACTION_DOWN`. On cancellatio
 - `isKeyboardVisibleOnMainDisplay()` recycles all window objects
 - Debug screenshots capped at 20 files (both accessibility and VD paths)
 
+## Locked phone and screen off
+
+- The VD requests `VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED` (API 33+) as an optional flag. The keyguard
+  is not applied to the VD; the phone's own lock is never dismissed. A rejected flag is dropped and
+  the VD is created as before.
+- `VdKeepAwake` holds a screen wake lock on the VD's own power group while the VD exists, so its apps
+  stay resumed after the main screen goes off. It never targets display 0.
+- Side effect: the device-wide wakefulness can stay awake after the main screen goes off, so the
+  deferred display-0 return also watches display 0's own state, not only `ACTION_SCREEN_OFF`.
+- The save-draft routine still refuses to start on a locked phone (`RESULT_DEVICE_LOCKED`).
+
 ## ShizukuClient
 
 > See: `platform/virtualdisplay/ShizukuClient.kt`
